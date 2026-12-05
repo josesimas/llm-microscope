@@ -50,14 +50,17 @@ quantized tensors).
 
 The *Display* panel controls the picture:
 
-- **Show**: weight values, RGB triples (three consecutive weights of a row become one pixel), or
-  the raw quantization codes of quantized tensors.
+- **Show**: weight values or the raw quantization codes of quantized tensors (and differences or
+  contributions, while comparing or after a run).
 - **Zoomed out**: how the weights under one pixel are combined: mean, RMS, largest magnitude,
   minimum, maximum or range. RMS is the default: weights are centred on zero, so their mean
   flattens out quickly as you zoom out. At one weight per pixel the weight itself is always
   shown, with its sign.
 - **Colours**, **Scale**, **Width**, **Centre**, **Curve**: the colour map and the range of values
-  it spans. The default map is blue – white – red. By default the range is ±3 standard deviations of what is on screen at the current
+  it spans. The default map is blue – white – red. *RGB triples* is the odd one out: three
+  consecutive weights of a row become the red, green and blue of one pixel, so every tensor is
+  drawn a third as wide. It works with values, differences and contributions; codes stay grey.
+  By default the range is ±3 standard deviations of what is on screen at the current
   zoom level, centred on zero (or on the mean, for tensors such as norm gains that sit far from
   zero).
 - **Scale per**: one colour scale per tensor, or one for the whole model.
@@ -107,8 +110,9 @@ records; Esc cancels. Every token is recorded once its picture is complete, so t
 smooth however long the tiles take to load. This needs [ffmpeg](https://ffmpeg.org) on the
 `PATH`. From the command line: `llm-microscope model.gguf --prompt "…" --video tokens.mp4`.
 
-The panel slides away when the pointer leaves it, leaving a one-line strip at the bottom of the
-window; point at the strip to bring it back. *Pin*, at the right of the panel, keeps it open.
+The pin at the right of the panel keeps it open, which is how it starts. Unpinned, the panel
+slides away when the pointer leaves it, leaving a one-line strip at the bottom of the window;
+point at the strip to bring it back.
 
 Weights themselves never change while a model runs; what changes is what flows through them. A
 matrix `W` turns an input vector `x` into `W·x`, and cell `W[i][j]` adds `W[i][j] · x[j]` to

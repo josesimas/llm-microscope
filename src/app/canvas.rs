@@ -7,7 +7,7 @@ use egui::{
 use llm_microscope::camera::Camera;
 use llm_microscope::decode::{DecodeKind, decode_range};
 use llm_microscope::layout::Rect64;
-use llm_microscope::mapping::{Display, Mapping, Scope};
+use llm_microscope::mapping::{Colormap, Display, Mapping, Scope};
 use llm_microscope::pyramid::{Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode};
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
@@ -171,17 +171,21 @@ fn activation(doc: &Doc, tensor: u32) -> Option<(u32, Scale)> {
     Some((a.epoch, a.scales.get(tensor as usize)?.clone()?))
 }
 
-fn views_for(display: Display, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
+/// The views drawn for a tensor: one, or the three channels when `rgb` asks for RGB triples.
+fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
     let meta = &doc.model.tensors[tensor as usize];
     let v = |mode| View { tensor, mode };
-    match display {
-        Display::Contribution if let Some((epoch, _)) = activation(doc, tensor) => {
-            ([v(ViewMode::Contrib(epoch)); 3], 1)
-        }
-        Display::RgbTriples if meta.cols >= 3 => ([v(ViewMode::Rgb(0)), v(ViewMode::Rgb(1)), v(ViewMode::Rgb(2))], 3),
-        Display::Codes if meta.dtype.is_quantized() => ([v(ViewMode::Codes); 3], 1),
-        Display::Diff if doc.store.reference().is_some_and(|r| r.meta(tensor).is_some()) => ([v(ViewMode::Diff); 3], 1),
-        _ => ([v(ViewMode::Scalar); 3], 1),
+    let mode = match display {
+        Display::Contribution if let Some((epoch, _)) = activation(doc, tensor) => ViewMode::Contrib(epoch),
+        Display::Codes if meta.dtype.is_quantized() => ViewMode::Codes,
+        Display::Diff if doc.store.reference().is_some_and(|r| r.meta(tensor).is_some()) => ViewMode::Diff,
+        _ => ViewMode::Scalar,
+    };
+    // Codes have no RGB-triple view: `rgb` leaves them as they are.
+    if rgb && meta.cols >= 3 && mode.rgb(0) != mode {
+        ([v(mode.rgb(0)), v(mode.rgb(1)), v(mode.rgb(2))], 3)
+    } else {
+        ([v(mode); 3], 1)
     }
 }
 
@@ -358,7 +362,7 @@ impl Canvas {
                     continue;
                 }
 
-                let (views, nviews) = views_for(mapping.display, tensor, doc);
+                let (views, nviews) = views_for(mapping.display, mapping.colormap == Colormap::Rgb, tensor, doc);
                 let views = &views[..nviews];
                 let geom = Geom::new(meta, views[0].mode);
                 if geom.is_empty() {
@@ -488,7 +492,7 @@ impl Canvas {
 
                     if settings.values
                         && self.camera.zoom >= VALUE_TEXT_ZOOM
-                        && mapping.display != Display::RgbTriples
+                        && views.len() == 1
                         && let Some(stats) = &stats
                     {
                         self.paint_values(&painter, doc, mapping, stats, views[0], &wr, band.row0, &visible);

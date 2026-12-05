@@ -100,7 +100,7 @@ struct Settings {
     /// Playback speed of the run panel, in tokens per second.
     run_speed: Option<f32>,
     run_crossfade: Option<bool>,
-    run_pinned: bool,
+    run_panel_pinned: Option<bool>,
     background_build: Option<bool>,
 }
 
@@ -196,6 +196,7 @@ impl App {
                 "bluered" => Colormap::BlueRed,
                 "viridis" => Colormap::Viridis,
                 "inferno" => Colormap::Inferno,
+                "rgb" => Colormap::Rgb,
                 _ => Colormap::Grey,
             };
         }
@@ -234,7 +235,7 @@ impl App {
         app.runner.crossfade = app.shot.is_none() && app.settings.run_crossfade.unwrap_or(true);
         app.quit_after_video = app.options.video.is_some();
         // Scripted runs of a prompt always show the panel.
-        app.runner.pinned = app.settings.run_pinned || app.options.prompt.is_some();
+        app.runner.pinned = app.settings.run_panel_pinned.unwrap_or(true) || app.options.prompt.is_some();
         if app.options.sample_diff {
             app.open_sample_comparison(&cc.egui_ctx);
         } else if app.options.sample {
@@ -251,8 +252,10 @@ impl App {
             app.runner.start(doc.model.clone(), &cc.egui_ctx);
         }
         if let Some(d) = &app.options.display {
+            if d == "rgb" {
+                app.settings.mapping.colormap = Colormap::Rgb;
+            }
             app.settings.mapping.display = match d.as_str() {
-                "rgb" => Display::RgbTriples,
                 "codes" => Display::Codes,
                 "diff" => Display::Diff,
                 _ => Display::Values,
@@ -690,7 +693,7 @@ impl eframe::App for App {
         if self.shot.is_none() && !self.quit_after_video {
             self.settings.run_speed = Some(self.runner.speed);
             self.settings.run_crossfade = Some(self.runner.crossfade);
-            self.settings.run_pinned = self.runner.pinned;
+            self.settings.run_panel_pinned = Some(self.runner.pinned);
             eframe::set_value(storage, SETTINGS_KEY, &self.settings);
         }
     }

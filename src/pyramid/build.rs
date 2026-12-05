@@ -79,6 +79,8 @@ pub struct Reader<'a> {
     scale: Option<Scale>,
     pub geom: Geom,
     tmp: Vec<f32>,
+    /// Whole columns of a row, from which a strided view picks its own.
+    wide: Vec<f32>,
 }
 
 impl<'a> Reader<'a> {
@@ -89,7 +91,7 @@ impl<'a> Reader<'a> {
     /// `reference` is needed for [`ViewMode::Diff`] only.
     pub fn with_reference(model: &'a Model, reference: Option<&'a Reference>, view: View) -> Result<Self> {
         let meta = &model.tensors[view.tensor as usize];
-        let minus = if view.mode == ViewMode::Diff {
+        let minus = if view.mode.whole() == ViewMode::Diff {
             let reference = reference.context("no model to compare with")?;
             let other = reference.meta(view.tensor).context("tensor has no counterpart")?;
             Some((reference.model.tensor_bytes(other)?, other.dtype))
@@ -103,6 +105,7 @@ impl<'a> Reader<'a> {
             scale: None,
             geom: Geom::new(meta, view.mode),
             tmp: Vec::new(),
+            wide: Vec::new(),
         })
     }
 
@@ -164,11 +167,14 @@ impl<'a> Reader<'a> {
         } else {
             let stride = g.stride as usize;
             let need = ((valid * stride) as u64).min(g.count - first) as usize;
-            self.tmp.resize(need, 0.0);
-            decode_range(self.bytes, self.dtype, g.kind, first, &mut self.tmp)?;
+            let mut wide = std::mem::take(&mut self.wide);
+            wide.resize(need, 0.0);
+            let read = self.read_flat(first, &mut wide);
             for (i, o) in out[..valid].iter_mut().enumerate() {
-                *o = self.tmp[i * stride + g.chan as usize];
+                *o = wide[i * stride + g.chan as usize];
             }
+            self.wide = wide;
+            read?;
         }
         Ok(valid)
     }
@@ -413,6 +419,18 @@ mod tests {
         let t = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
         assert_eq!((t.w, t.h), (3, 2));
         assert_eq!(t.data, TileData::Values(vec![1.0, 4.0, 7.0, 11.0, 14.0, 17.0]));
+    }
+
+    #[test]
+    fn rgb_channels_of_contributions_are_scaled_by_their_own_column() {
+        let values: Vec<f32> = (0..20).map(|v| v as f32).collect();
+        let (_tmp, model) = model_from_f32(&[2, 10], &values);
+        let x: Vec<f32> = (0..10).map(|c| 10f32.powi(c % 3)).collect();
+        let view = View { tensor: 0, mode: ViewMode::ContribRgb(7, 1) };
+        let mut r = Reader::with_scale(&model, view, Scale::Cols(x.into())).unwrap();
+        let t = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
+        // Columns 1, 4 and 7 of each row, each times 10.
+        assert_eq!(t.data, TileData::Values(vec![10.0, 40.0, 70.0, 110.0, 140.0, 170.0]));
     }
 
     #[test]

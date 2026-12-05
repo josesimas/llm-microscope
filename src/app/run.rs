@@ -97,7 +97,7 @@ impl Default for Runner {
             crossfade: true,
             want_video: false,
             reveal: false,
-            pinned: false,
+            pinned: true,
             shown: false,
             rect: egui::Rect::NOTHING,
             away: None,
@@ -109,6 +109,35 @@ impl Default for Runner {
             head: None,
         }
     }
+}
+
+/// A drawing-pin button: upright and lit when `pinned`, lying on its side when not.
+fn pin_button(ui: &mut egui::Ui, pinned: bool) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(22.0, 20.0), Sense::click());
+    let visuals = ui.style().interact_selectable(&response, pinned);
+    let painter = ui.painter();
+    if pinned || response.hovered() {
+        painter.rect_filled(rect, 3.0, visuals.bg_fill);
+    }
+    let colour = if pinned { Color32::WHITE } else { Color32::from_gray(170) };
+    // The pin is drawn pointing down, then turned 45 degrees when it is not holding anything.
+    let (sin, cos) = if pinned { (0.0f32, 1.0f32) } else { (0.707, 0.707) };
+    let at = |x: f32, y: f32| rect.center() + vec2(x * cos - y * sin, x * sin + y * cos);
+    let line = Stroke::new(1.6, colour);
+    // Cap, body, flange and needle.
+    painter.line_segment([at(-3.0, -6.5), at(3.0, -6.5)], line);
+    painter.add(egui::Shape::convex_polygon(
+        vec![at(-2.0, -6.5), at(2.0, -6.5), at(2.0, -1.0), at(-2.0, -1.0)],
+        colour,
+        Stroke::NONE,
+    ));
+    painter.line_segment([at(-4.5, -0.5), at(4.5, -0.5)], line);
+    painter.line_segment([at(0.0, -0.5), at(0.0, 7.0)], Stroke::new(1.2, colour));
+    response.on_hover_text(if pinned {
+        "Pinned: the panel stays open. Click to let it slide away when the pointer leaves it."
+    } else {
+        "Not pinned: the panel slides away when the pointer leaves it. Click to keep it open."
+    })
 }
 
 /// Token text with its whitespace made visible.
@@ -441,11 +470,7 @@ impl Runner {
             ui.strong("Run");
             ui.weak("Feed a prompt through the model and see, token by token, which weights it used.");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let pin = ui.selectable_label(self.pinned, "Pin").on_hover_text(
-                    "Keep this panel open. Unpinned, it slides away when the pointer leaves it and comes back \
-                     when you point at the bottom of the window.",
-                );
-                if pin.clicked() {
+                if pin_button(ui, self.pinned).clicked() {
                     self.pinned = !self.pinned;
                 }
             });

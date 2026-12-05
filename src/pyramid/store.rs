@@ -92,8 +92,7 @@ pub struct TileStore {
 
 /// The view whose statistics colour `view`: RGB channels share those of the plain values.
 fn stats_key(view: View) -> View {
-    let mode = if matches!(view.mode, ViewMode::Rgb(_)) { ViewMode::Scalar } else { view.mode };
-    View { tensor: view.tensor, mode }
+    View { tensor: view.tensor, mode: view.mode.whole() }
 }
 
 impl TileStore {
@@ -185,7 +184,7 @@ impl TileStore {
     pub fn set_activations(&self, activations: Option<Arc<Activations>>) {
         let epoch = activations.as_ref().map(|a| a.epoch);
         *self.inner.activations.lock().unwrap() = activations;
-        let old = |mode: ViewMode| matches!(mode, ViewMode::Contrib(e) if Some(e) != epoch);
+        let old = |mode: ViewMode| mode.epoch().is_some_and(|e| Some(e) != epoch);
         let mut s = self.inner.shared.lock().unwrap();
         s.stats.retain(|v, _| !old(v.mode));
         s.failed.retain(|k| !old(k.view.mode));
@@ -335,12 +334,12 @@ impl Inner {
 
     /// True for a contribution view of activations that are no longer the current ones.
     fn outdated(&self, view: View) -> bool {
-        let ViewMode::Contrib(epoch) = view.mode else { return false };
+        let Some(epoch) = view.mode.epoch() else { return false };
         self.activations.lock().unwrap().as_ref().is_none_or(|a| a.epoch != epoch)
     }
 
     fn reader(&self, view: View) -> Result<Reader<'_>> {
-        if let ViewMode::Contrib(epoch) = view.mode {
+        if let Some(epoch) = view.mode.epoch() {
             let current = self.activations.lock().unwrap().clone().filter(|a| a.epoch == epoch);
             let scale = current
                 .and_then(|a| a.scales.get(view.tensor as usize).cloned().flatten())
@@ -429,7 +428,7 @@ impl Inner {
             match result {
                 Ok(pyramid) => {
                     // RGB channels share the scalar view's statistics.
-                    if let (Some(p), false) = (&pyramid, matches!(view.mode, ViewMode::Rgb(_))) {
+                    if let (Some(p), false) = (&pyramid, view.mode.channel().is_some()) {
                         let key = stats_key(view);
                         if let Some(old) = s.stats.get(&key) {
                             let exact = old.with_exact(p.top, p.first_level, &p.levels);
@@ -468,7 +467,7 @@ impl Inner {
     /// Picks the next view to build: one that is on screen, else the next tensor in file order.
     fn next_view(&self, s: &mut Shared) -> Option<View> {
         // Contributions change with every token, so their coarse levels stay sampled previews.
-        let stored = |v: &&View| !matches!(v.mode, ViewMode::Contrib(_));
+        let stored = |v: &&View| v.mode.epoch().is_none();
         if let Some(v) = s.wanted_views.iter().filter(stored).find(|v| !s.views.contains_key(v)) {
             return Some(*v);
         }
@@ -492,7 +491,7 @@ impl Inner {
         if geom.is_empty() || geom.max_level() < STORED_LEVEL {
             return Ok(None);
         }
-        let minus = match (view.mode, &self.reference) {
+        let minus = match (view.mode.whole(), &self.reference) {
             (ViewMode::Diff, Some(r)) => r.meta(view.tensor).map(|other| (self.reference_dir.as_path(), other)),
             _ => None,
         };

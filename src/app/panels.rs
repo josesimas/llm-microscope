@@ -36,8 +36,6 @@ impl App {
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
-            ui.strong("LLM Microscope");
-            ui.separator();
             ui.menu_button("File", |ui| {
                 if ui.button("Open…").clicked() {
                     ui.close();
@@ -495,15 +493,12 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
         egui::ComboBox::from_id_salt("display")
             .selected_text(match m.display {
                 Display::Values => "Weight values",
-                Display::RgbTriples => "RGB triples",
                 Display::Codes => "Quantization codes",
                 Display::Diff => "Difference",
                 Display::Contribution => "Contributions",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut m.display, Display::Values, "Weight values");
-                ui.selectable_value(&mut m.display, Display::RgbTriples, "RGB triples")
-                    .on_hover_text("Three consecutive weights in a row become the red, green and blue of one pixel.");
                 ui.selectable_value(&mut m.display, Display::Codes, "Quantization codes").on_hover_text(
                     "The raw integers stored in quantized tensors, before scaling. Other tensors show their values.",
                 );
@@ -528,12 +523,15 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
         ui.end_row();
 
         ui.label("Colours");
-        ui.add_enabled_ui(m.display != Display::RgbTriples, |ui| {
-            egui::ComboBox::from_id_salt("colormap").selected_text(m.colormap.label()).show_ui(ui, |ui| {
-                for c in Colormap::ALL {
-                    ui.selectable_value(&mut m.colormap, c, c.label());
+        egui::ComboBox::from_id_salt("colormap").selected_text(m.colormap.label()).show_ui(ui, |ui| {
+            for c in Colormap::ALL {
+                let item = ui.selectable_value(&mut m.colormap, c, c.label());
+                if c == Colormap::Rgb {
+                    item.on_hover_text(
+                        "Three consecutive weights in a row become the red, green and blue of one pixel, so                          every tensor is drawn a third as wide. Quantization codes stay grey.",
+                    );
                 }
-            });
+            }
         });
         ui.end_row();
 

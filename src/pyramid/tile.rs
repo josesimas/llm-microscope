@@ -26,6 +26,48 @@ pub enum ViewMode {
     /// Each weight times the activation that met it for one token. The number identifies the
     /// set of activations, so that tiles of an earlier token are not reused.
     Contrib(u32),
+    /// One channel of the RGB-triple view of [`ViewMode::Diff`].
+    DiffRgb(u8),
+    /// One channel of the RGB-triple view of [`ViewMode::Contrib`].
+    ContribRgb(u32, u8),
+}
+
+impl ViewMode {
+    /// The channel of an RGB-triple view.
+    pub fn channel(self) -> Option<u8> {
+        match self {
+            ViewMode::Rgb(c) | ViewMode::DiffRgb(c) | ViewMode::ContribRgb(_, c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// The same view of every column instead of one channel.
+    pub fn whole(self) -> ViewMode {
+        match self {
+            ViewMode::Rgb(_) => ViewMode::Scalar,
+            ViewMode::DiffRgb(_) => ViewMode::Diff,
+            ViewMode::ContribRgb(epoch, _) => ViewMode::Contrib(epoch),
+            other => other,
+        }
+    }
+
+    /// Channel `c` of this view. Quantization codes have no RGB-triple view.
+    pub fn rgb(self, c: u8) -> ViewMode {
+        match self.whole() {
+            ViewMode::Scalar => ViewMode::Rgb(c),
+            ViewMode::Diff => ViewMode::DiffRgb(c),
+            ViewMode::Contrib(epoch) => ViewMode::ContribRgb(epoch, c),
+            other => other,
+        }
+    }
+
+    /// The set of activations a contribution view was made from.
+    pub fn epoch(self) -> Option<u32> {
+        match self {
+            ViewMode::Contrib(epoch) | ViewMode::ContribRgb(epoch, _) => Some(epoch),
+            _ => None,
+        }
+    }
 }
 
 /// A tensor seen through a [`ViewMode`].
@@ -54,10 +96,10 @@ pub struct Geom {
 
 impl Geom {
     pub fn new(meta: &TensorMeta, mode: ViewMode) -> Self {
-        let (stride, chan, kind) = match mode {
-            ViewMode::Scalar | ViewMode::Diff | ViewMode::Contrib(_) => (1, 0, DecodeKind::Values),
-            ViewMode::Rgb(c) => (3, c.min(2) as u64, DecodeKind::Values),
-            ViewMode::Codes => (1, 0, DecodeKind::Codes),
+        let kind = if mode == ViewMode::Codes { DecodeKind::Codes } else { DecodeKind::Values };
+        let (stride, chan) = match mode.channel() {
+            Some(c) => (3, c.min(2) as u64),
+            None => (1, 0),
         };
         Self { rows: meta.rows, cols: meta.cols / stride, stride, chan, real_cols: meta.cols, count: meta.count, kind }
     }

@@ -8,10 +8,10 @@ use std::sync::OnceLock;
 /// What is drawn for each tensor.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Display {
-    /// One weight per pixel.
+    /// One weight per pixel. Settings saved when RGB triples were a display of their own
+    /// read as this.
+    #[serde(alias = "RgbTriples")]
     Values,
-    /// Three consecutive weights of a row become the red, green and blue of one pixel.
-    RgbTriples,
     /// Raw quantization codes of block-quantized tensors.
     Codes,
     /// Each weight minus the same weight of the model compared with.
@@ -33,16 +33,21 @@ pub enum Colormap {
     BlueRed,
     Viridis,
     Inferno,
+    /// Three consecutive weights of a row become the red, green and blue of one pixel.
+    /// Quantization codes, and tensors less than three columns wide, are drawn in grey.
+    Rgb,
 }
 
 impl Colormap {
-    pub const ALL: [Colormap; 4] = [Colormap::Grey, Colormap::BlueRed, Colormap::Viridis, Colormap::Inferno];
+    pub const ALL: [Colormap; 5] =
+        [Colormap::Grey, Colormap::BlueRed, Colormap::Viridis, Colormap::Inferno, Colormap::Rgb];
     pub fn label(self) -> &'static str {
         match self {
             Colormap::Grey => "Grey",
             Colormap::BlueRed => "Blue – white – red",
             Colormap::Viridis => "Viridis",
             Colormap::Inferno => "Inferno",
+            Colormap::Rgb => "RGB triples",
         }
     }
 }
@@ -303,7 +308,7 @@ pub fn lut(map: Colormap) -> &'static [[u8; 3]; 256] {
         [ramp(grey), ramp(blue_red), ramp(viridis), ramp(inferno)]
     });
     &tables[match map {
-        Colormap::Grey => 0,
+        Colormap::Grey | Colormap::Rgb => 0,
         Colormap::BlueRed => 1,
         Colormap::Viridis => 2,
         Colormap::Inferno => 3,
