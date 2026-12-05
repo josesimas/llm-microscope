@@ -2,7 +2,7 @@
 //! pick a token to see what it did to the weights.
 
 use super::Doc;
-use egui::{Color32, RichText};
+use egui::{Color32, RichText, Sense, Stroke, StrokeKind, vec2};
 use llm_microscope::infer::{Engine, Session, Step};
 use llm_microscope::mapping::{Display, Mapping};
 use llm_microscope::pyramid::Activations;
@@ -49,6 +49,9 @@ pub struct Runner {
     /// The token whose activations the tile store currently holds.
     applied: Option<usize>,
     epoch: u32,
+    /// Layer and head whose attention tints the tokens; `None` averages over all.
+    layer: Option<usize>,
+    head: Option<usize>,
 }
 
 impl Default for Runner {
@@ -63,6 +66,8 @@ impl Default for Runner {
             follow: true,
             applied: None,
             epoch: 0,
+            layer: None,
+            head: None,
         }
     }
 }
@@ -81,6 +86,8 @@ impl Runner {
         self.selected = None;
         self.applied = None;
         self.follow = true;
+        self.layer = None;
+        self.head = None;
     }
 
     pub fn stop(&mut self) {
@@ -220,6 +227,67 @@ impl Runner {
         }
     }
 
+    /// One cell per head, layers left to right: how sharply the head focused (the largest
+    /// share it gave to a single token). Click a cell to tint the tokens by that head.
+    fn head_grid(&mut self, ui: &mut egui::Ui, att: &llm_microscope::infer::Attention, texts: &[String]) {
+        if att.layers == 0 || att.heads == 0 {
+            return;
+        }
+        let cell_h = (104.0 / att.heads as f32).clamp(3.0, 8.0);
+        let cell_w = (360.0 / att.layers as f32).clamp(3.0, 8.0);
+        let size = vec2(cell_w * att.layers as f32, cell_h * att.heads as f32);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+        let painter = ui.painter_at(rect.expand(1.0));
+        let lut = llm_microscope::mapping::lut(llm_microscope::mapping::Colormap::Inferno);
+        let cell = |l: usize, h: usize| {
+            egui::Rect::from_min_size(rect.min + vec2(l as f32 * cell_w, h as f32 * cell_h), vec2(cell_w, cell_h))
+        };
+        // The token each head looked at most, and how much.
+        let peak = |l: usize, h: usize| {
+            att.head(l, h)
+                .iter()
+                .copied()
+                .enumerate()
+                .fold((0, 0f32), |best, (i, w)| if w > best.1 { (i, w) } else { best })
+        };
+        for l in 0..att.layers {
+            for h in 0..att.heads {
+                let [r, g, b] = lut[(peak(l, h).1.clamp(0.0, 1.0) * 255.0) as usize];
+                painter.rect_filled(cell(l, h), 0.0, Color32::from_rgb(r, g, b));
+            }
+        }
+        let chosen = Stroke::new(1.0, Color32::WHITE);
+        match (self.layer, self.head) {
+            (Some(l), Some(h)) if l < att.layers && h < att.heads => {
+                painter.rect_stroke(cell(l, h), 0.0, chosen, StrokeKind::Outside);
+            }
+            (Some(l), None) if l < att.layers => {
+                let column = egui::Rect::from_min_max(cell(l, 0).min, cell(l, att.heads - 1).max);
+                painter.rect_stroke(column, 0.0, chosen, StrokeKind::Outside);
+            }
+            (None, Some(h)) if h < att.heads => {
+                let row = egui::Rect::from_min_max(cell(0, h).min, cell(att.layers - 1, h).max);
+                painter.rect_stroke(row, 0.0, chosen, StrokeKind::Outside);
+            }
+            _ => {}
+        }
+        if let Some(p) = response.hover_pos() {
+            let l = (((p.x - rect.left()) / cell_w) as usize).min(att.layers - 1);
+            let h = (((p.y - rect.top()) / cell_h) as usize).min(att.heads - 1);
+            let (at, share) = peak(l, h);
+            let token = texts.get(at).map(String::as_str).unwrap_or("");
+            response.clone().on_hover_text(format!(
+                "Layer {l}, head {h}\nlooked most at token {at} “{token}”: {:.0} %\nClick to tint the tokens by this head.",
+                share * 100.0
+            ));
+            painter.rect_stroke(cell(l, h), 0.0, Stroke::new(1.0, Color32::from_gray(200)), StrokeKind::Outside);
+            if response.clicked() {
+                (self.layer, self.head) =
+                    if (self.layer, self.head) == (Some(l), Some(h)) { (None, None) } else { (Some(l), Some(h)) };
+            }
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &Doc) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -275,41 +343,104 @@ impl Runner {
                 ui.weak("  ·  click a token, or step with [ and ]");
             }
         });
-        let mut clicked = None;
-        egui::ScrollArea::vertical().max_height(96.0).auto_shrink([false, true]).show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(2.0, 2.0);
-                for (i, text) in s.texts.iter().enumerate() {
-                    let mut label = RichText::new(text).monospace();
-                    if i < s.prompt_len {
-                        label = label.color(Color32::from_gray(170));
-                    }
-                    let chip = ui.add(egui::Button::selectable(self.selected == Some(i), label));
-                    if chip.clicked() {
-                        clicked = Some(i);
-                    }
-                    if self.follow && i + 1 == s.texts.len() {
-                        chip.scroll_to_me(None);
-                    }
+        let step = self.selected.and_then(|i| s.steps.get(i)).cloned();
+        let (texts, prompt_len) = (s.texts.clone(), s.prompt_len);
+        drop(s);
+        // How much the selected token looked at each token up to itself.
+        let looked: Vec<f32> = step.as_ref().map(|st| st.attention.mean(self.layer, self.head)).unwrap_or_default();
+
+        if let Some(step) = &step {
+            let att = &step.attention;
+            ui.horizontal(|ui| {
+                ui.weak("Attention from the selected token:");
+                let name = |v: Option<usize>| v.map_or("all".to_string(), |v| v.to_string());
+                egui::ComboBox::from_id_salt("att-layer")
+                    .width(56.0)
+                    .selected_text(format!("layer {}", name(self.layer)))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.layer, None, "all layers");
+                        for l in 0..att.layers {
+                            ui.selectable_value(&mut self.layer, Some(l), format!("layer {l}"));
+                        }
+                    });
+                egui::ComboBox::from_id_salt("att-head")
+                    .width(56.0)
+                    .selected_text(format!("head {}", name(self.head)))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut self.head, None, "all heads");
+                        for h in 0..att.heads {
+                            ui.selectable_value(&mut self.head, Some(h), format!("head {h}"));
+                        }
+                    });
+                if (self.layer.is_some() || self.head.is_some()) && ui.small_button("All").clicked() {
+                    self.layer = None;
+                    self.head = None;
                 }
+                ui.weak("Tokens are tinted by how much it looked at them; the grid shows every head.");
+            });
+        }
+
+        let mut clicked = None;
+        ui.horizontal_top(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if let Some(step) = &step {
+                    self.head_grid(ui, &step.attention, &texts);
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                    egui::ScrollArea::vertical().max_height(104.0).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(2.0, 2.0);
+                            for (i, text) in texts.iter().enumerate() {
+                                let mut label = RichText::new(text).monospace();
+                                let weight = looked.get(i).copied();
+                                // Square root, so that small shares remain visible.
+                                let t = weight.unwrap_or(0.0).clamp(0.0, 1.0).sqrt();
+                                let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t) as u8;
+                                let fill = Color32::from_rgb(mix(38, 240), mix(40, 128), mix(46, 32));
+                                label = label.color(if t > 0.55 {
+                                    Color32::BLACK
+                                } else if i < prompt_len {
+                                    Color32::from_gray(170)
+                                } else {
+                                    Color32::from_gray(235)
+                                });
+                                let selected = self.selected == Some(i);
+                                let stroke = if selected { Stroke::new(1.5, Color32::WHITE) } else { Stroke::NONE };
+                                let chip = ui.add(egui::Button::new(label).fill(fill).stroke(stroke));
+                                let chip = match weight {
+                                    Some(w) => chip
+                                        .on_hover_text(format!("{:.1} % of the selected token's attention", w * 100.0)),
+                                    None => chip,
+                                };
+                                if chip.clicked() {
+                                    clicked = Some(i);
+                                }
+                                if self.follow && i + 1 == texts.len() {
+                                    chip.scroll_to_me(None);
+                                }
+                            }
+                        });
+                    });
+                    if let Some(step) = &step {
+                        let tok = self.engine.lock().unwrap().clone();
+                        if let Some(engine) = tok {
+                            let top: Vec<String> = step
+                                .top
+                                .iter()
+                                .take(6)
+                                .map(|(t, p)| {
+                                    format!("{} {:.0}%", visible(&engine.tokenizer.token_text(*t)), p * 100.0)
+                                })
+                                .collect();
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak("Predicted next:");
+                                ui.monospace(top.join("   "));
+                            });
+                        }
+                    }
+                });
             });
         });
-        if let Some(step) = self.selected.and_then(|i| s.steps.get(i)) {
-            let tok = self.engine.lock().unwrap().clone();
-            if let Some(engine) = tok {
-                let top: Vec<String> = step
-                    .top
-                    .iter()
-                    .take(6)
-                    .map(|(t, p)| format!("{} {:.0}%", visible(&engine.tokenizer.token_text(*t)), p * 100.0))
-                    .collect();
-                ui.horizontal_wrapped(|ui| {
-                    ui.weak("Predicted next:");
-                    ui.monospace(top.join("   "));
-                });
-            }
-        }
-        drop(s);
         if let Some(i) = clicked {
             self.selected = Some(i);
             self.follow = false;

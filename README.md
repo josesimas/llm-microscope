@@ -100,6 +100,11 @@ active for the token, and strong cells are where an active feature met a large w
 embedding table, only the row of the token is kept.
 
 - Under the tokens, *Predicted next* lists what the model expected to follow the selected token.
+- The tokens are tinted by attention: how much the selected token looked at each token up to
+  itself, averaged over all layers and heads, or for the layer and head chosen above them.
+- The grid at the right has one cell per attention head, layers left to right. A bright cell is a
+  head that put most of its attention on a single token; hover to see which, click to tint the
+  tokens by that head alone.
 - The status bar shows the weight, its input and their product under the pointer.
 - Zoomed out, contributions are drawn from a sample of each tensor ("Sampled preview"); from
   about 16 weights per pixel inwards every weight is read.

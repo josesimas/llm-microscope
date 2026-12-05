@@ -361,5 +361,8 @@ by that vector inside `pyramid::build::Reader`; `epoch` changes with the selecte
 that tiles are not reused. Contribution views have no stored zoom levels: coarse levels are
 always sampled previews. The run panel is `src/app/run.rs`.
 
-Not covered: other architectures, sampling other than greedy, chat templates, attention
-patterns and per-neuron views.
+Each step also keeps the attention weights of every head (`infer::Attention`), which the run
+panel shows as token tints and a layer × head grid.
+
+Not covered: other architectures, sampling other than greedy, chat templates and per-neuron
+views.

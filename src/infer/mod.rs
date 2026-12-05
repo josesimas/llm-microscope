@@ -65,9 +65,45 @@ pub struct Engine {
     output: u32,
 }
 
+/// How much one token looked at each token so far, for every head of every layer.
+#[derive(Clone, Debug, Default)]
+pub struct Attention {
+    pub layers: usize,
+    pub heads: usize,
+    /// Tokens that could be looked at: everything up to and including this one.
+    pub seen: usize,
+    /// `layers × heads × seen` weights; each head's weights sum to one.
+    weights: Vec<f32>,
+}
+
+impl Attention {
+    /// The weights of one head over tokens `0 .. seen`.
+    pub fn head(&self, layer: usize, head: usize) -> &[f32] {
+        let at = (layer * self.heads + head) * self.seen;
+        &self.weights[at..at + self.seen]
+    }
+
+    /// The average over the given layer and head, or over all of them where `None`.
+    pub fn mean(&self, layer: Option<usize>, head: Option<usize>) -> Vec<f32> {
+        let mut out = vec![0f32; self.seen];
+        let mut count = 0f32;
+        for l in layer.map_or(0..self.layers, |l| l..l + 1) {
+            for h in head.map_or(0..self.heads, |h| h..h + 1) {
+                if l < self.layers && h < self.heads {
+                    out.iter_mut().zip(self.head(l, h)).for_each(|(o, w)| *o += w);
+                    count += 1.0;
+                }
+            }
+        }
+        out.iter_mut().for_each(|o| *o /= count.max(1.0));
+        out
+    }
+}
+
 /// What the model did with one token.
 pub struct Step {
     pub token: u32,
+    pub attention: Attention,
     /// For each matrix used: what multiplied it. Columns for ordinary matrices, the looked-up
     /// row for the embedding.
     pub inputs: Vec<(u32, Scale)>,
@@ -282,8 +318,19 @@ impl Session {
         if n == 0 {
             return Ok(Vec::new());
         }
-        let mut steps: Vec<Step> =
-            tokens.iter().map(|&token| Step { token, inputs: Vec::new(), top: Vec::new() }).collect();
+        let mut steps: Vec<Step> = tokens
+            .iter()
+            .map(|&token| Step { token, attention: Attention::default(), inputs: Vec::new(), top: Vec::new() })
+            .collect();
+        for (i, step) in steps.iter_mut().enumerate() {
+            let seen = self.len + i + 1;
+            step.attention = Attention {
+                layers: cfg.layers,
+                heads: cfg.heads,
+                seen,
+                weights: Vec::with_capacity(cfg.layers * cfg.heads * seen),
+            };
+        }
         let record = |steps: &mut [Step], tensor: u32, x: &[f32], len: usize| {
             for (s, v) in steps.iter_mut().zip(rows_of(x, len)) {
                 s.inputs.push((tensor, Scale::Cols(v)));
@@ -331,28 +378,36 @@ impl Session {
             let group = cfg.heads / cfg.kv_heads;
             let scale = 1.0 / (hd as f32).sqrt();
             let start = self.len;
-            mixed.par_chunks_mut(hd).enumerate().for_each(|(i, out)| {
-                let (t, head) = (i / cfg.heads, i % cfg.heads);
-                let kv = head / group;
-                let query = &q[i * hd..(i + 1) * hd];
-                // Each token attends to itself and everything before it.
-                let seen = start + t + 1;
-                let mut scores: Vec<f32> =
-                    (0..seen).map(|s| dot(query, &keys[s * kv_dim + kv * hd..][..hd]) * scale).collect();
-                let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
-                let mut total = 0.0;
-                for s in &mut scores {
-                    *s = (*s - max).exp();
-                    total += *s;
-                }
-                for (s, p) in scores.iter().enumerate() {
-                    let value = &values[s * kv_dim + kv * hd..][..hd];
-                    let p = p / total;
-                    for (o, v) in out.iter_mut().zip(value) {
-                        *o += p * v;
+            let looked: Vec<Vec<f32>> = mixed
+                .par_chunks_mut(hd)
+                .enumerate()
+                .map(|(i, out)| {
+                    let (t, head) = (i / cfg.heads, i % cfg.heads);
+                    let kv = head / group;
+                    let query = &q[i * hd..(i + 1) * hd];
+                    // Each token attends to itself and everything before it.
+                    let seen = start + t + 1;
+                    let mut scores: Vec<f32> =
+                        (0..seen).map(|s| dot(query, &keys[s * kv_dim + kv * hd..][..hd]) * scale).collect();
+                    let max = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let mut total = 0.0;
+                    for s in &mut scores {
+                        *s = (*s - max).exp();
+                        total += *s;
                     }
-                }
-            });
+                    for (s, p) in scores.iter_mut().enumerate() {
+                        let value = &values[s * kv_dim + kv * hd..][..hd];
+                        *p /= total;
+                        for (o, v) in out.iter_mut().zip(value) {
+                            *o += *p * v;
+                        }
+                    }
+                    scores
+                })
+                .collect();
+            for (i, weights) in looked.iter().enumerate() {
+                steps[i / cfg.heads].attention.weights.extend_from_slice(weights);
+            }
             record(&mut steps, b.o, &mixed, cfg.heads * hd);
             let attn = e.matmul(b.o, b.o_bias, &mixed, n)?;
             x.iter_mut().zip(&attn).for_each(|(x, a)| *x += a);
@@ -474,10 +529,24 @@ mod tests {
                     assert!((p - q).abs() < 1e-5, "{arch}: {p} vs {q}");
                 }
                 assert!(a.top.windows(2).all(|w| w[0].1 >= w[1].1));
+                // Attention of every head is a distribution over the tokens seen so far.
+                let att = &a.attention;
+                assert_eq!((att.layers, att.heads), (2, 4));
+                for (l, h) in [(0, 0), (1, 3)] {
+                    let w = att.head(l, h);
+                    assert_eq!(w.len(), att.seen);
+                    assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-5);
+                    assert!(w.iter().zip(b.attention.head(l, h)).all(|(x, y)| (x - y).abs() < 1e-5));
+                }
+                assert!((att.mean(None, None).iter().sum::<f32>() - 1.0).abs() < 1e-5);
                 // The embedding row, seven matrices per layer, and the output matrix unless tied.
                 assert_eq!(a.inputs.len(), 1 + 2 * 7 + usize::from(!tied));
             }
             // Position matters: the same token at another place predicts differently.
+            assert_eq!(
+                batch.iter().map(|s| s.attention.seen).collect::<Vec<_>>(),
+                (1..=tokens.len()).collect::<Vec<_>>()
+            );
             let repeat = Session::new(engine.clone()).feed(&[tokens[0], tokens[1], tokens[0]]).unwrap();
             assert!((repeat[0].top[0].1 - repeat[2].top[0].1).abs() > 1e-6);
         }
