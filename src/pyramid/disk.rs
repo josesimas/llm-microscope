@@ -229,19 +229,33 @@ pub fn model_cache_dir(root: &Path, model: &Model) -> PathBuf {
 }
 
 /// Cache file of one tensor view inside [`model_cache_dir`].
-pub fn pyramid_path(model_dir: &Path, meta: &TensorMeta, mode: ViewMode) -> PathBuf {
+/// For [`ViewMode::Diff`], `minus` is the cache directory of the other model and the tensor
+/// that is subtracted.
+pub fn pyramid_path(
+    model_dir: &Path,
+    meta: &TensorMeta,
+    mode: ViewMode,
+    minus: Option<(&Path, &TensorMeta)>,
+) -> PathBuf {
+    fn identity(h: &mut blake3::Hasher, meta: &TensorMeta) {
+        h.update(meta.name.as_bytes());
+        h.update(&(meta.file as u64).to_le_bytes());
+        h.update(&meta.offset.to_le_bytes());
+        h.update(&meta.byte_len.to_le_bytes());
+        h.update(meta.dtype.name().as_bytes());
+        for d in &meta.shape {
+            h.update(&d.to_le_bytes());
+        }
+    }
     let mut h = blake3::Hasher::new();
     h.update(&CACHE_VERSION.to_le_bytes());
     h.update(&[super::tile::STORED_LEVEL]);
-    h.update(meta.name.as_bytes());
-    h.update(&(meta.file as u64).to_le_bytes());
-    h.update(&meta.offset.to_le_bytes());
-    h.update(&meta.byte_len.to_le_bytes());
-    h.update(meta.dtype.name().as_bytes());
-    for d in &meta.shape {
-        h.update(&d.to_le_bytes());
-    }
+    identity(&mut h, meta);
     h.update(format!("{mode:?}").as_bytes());
+    if let Some((dir, other)) = minus {
+        h.update(dir.to_string_lossy().as_bytes());
+        identity(&mut h, other);
+    }
     model_dir.join(format!("{}.pyr", &h.finalize().to_hex()[..24]))
 }
 
@@ -271,9 +285,9 @@ mod tests {
         let values: Vec<f32> = (0..300 * 700).map(|i| ((i * 31) % 97) as f32 - 48.0).collect();
         let (_tmp, model) = model_from_f32(&[300, 700], &values);
         let view = View { tensor: 0, mode: ViewMode::Scalar };
-        let built = build_pyramid(&model, view, &|| false).unwrap().unwrap();
+        let built = build_pyramid(&model, None, view, &|| false).unwrap().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = pyramid_path(dir.path(), &model.tensors[0], view.mode);
+        let path = pyramid_path(dir.path(), &model.tensors[0], view.mode, None);
         write(&path, &built).unwrap();
 
         let file = PyramidFile::open(&path).unwrap();
@@ -296,7 +310,7 @@ mod tests {
         values[77] = f32::NAN;
         let (_tmp, model) = model_from_f32(&[5000], &values);
         let view = View { tensor: 0, mode: ViewMode::Scalar };
-        let built = build_pyramid(&model, view, &|| false).unwrap().unwrap();
+        let built = build_pyramid(&model, None, view, &|| false).unwrap().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.pyr");
         write(&path, &built).unwrap();

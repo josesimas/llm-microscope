@@ -9,6 +9,7 @@ use llm_microscope::decode::{DecodeKind, decode_range};
 use llm_microscope::layout::Rect64;
 use llm_microscope::mapping::{Display, Mapping, Scope};
 use llm_microscope::pyramid::{Geom, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, ViewMode};
+use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -62,6 +63,8 @@ pub struct Hover {
     pub index: Option<u64>,
     pub value: Option<f32>,
     pub code: Option<f32>,
+    /// The same weight in the model compared with.
+    pub other: Option<f32>,
 }
 
 /// Counters from the last frame, for the status bar and for automated screenshots.
@@ -118,6 +121,7 @@ fn views_for(display: Display, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
     match display {
         Display::RgbTriples if meta.cols >= 3 => ([v(ViewMode::Rgb(0)), v(ViewMode::Rgb(1)), v(ViewMode::Rgb(2))], 3),
         Display::Codes if meta.dtype.is_quantized() => ([v(ViewMode::Codes); 3], 1),
+        Display::Diff if doc.store.reference().is_some_and(|r| r.meta(tensor).is_some()) => ([v(ViewMode::Diff); 3], 1),
         _ => ([v(ViewMode::Scalar); 3], 1),
     }
 }
@@ -219,15 +223,20 @@ impl Canvas {
             if let Some((t, row, col)) = doc.layout.hit(wx, wy) {
                 let meta = &doc.model.tensors[t as usize];
                 let index = Some(row * meta.cols + col).filter(|&i| i < meta.count);
-                let read = |kind| {
-                    let bytes = doc.model.tensor_bytes(meta).ok()?;
+                let read = |model: &Model, meta: &TensorMeta, kind| {
+                    let bytes = model.tensor_bytes(meta).ok()?;
                     let mut out = [0f32; 1];
                     decode_range(bytes, meta.dtype, kind, index?, &mut out).ok()?;
                     Some(out[0])
                 };
-                let value = if meta.drawable() { read(DecodeKind::Values) } else { None };
-                let code = if meta.dtype.is_quantized() { read(DecodeKind::Codes) } else { None };
-                self.hover = Some(Hover { tensor: t, row, col, index, value, code });
+                let value = if meta.drawable() { read(&doc.model, meta, DecodeKind::Values) } else { None };
+                let code = if meta.dtype.is_quantized() { read(&doc.model, meta, DecodeKind::Codes) } else { None };
+                let other = doc
+                    .store
+                    .reference()
+                    .and_then(|r| read(&r.model, r.meta(t)?, DecodeKind::Values))
+                    .filter(|_| mapping.display == Display::Diff);
+                self.hover = Some(Hover { tensor: t, row, col, index, value, code, other });
             }
         }
         if response.clicked() {
@@ -271,7 +280,13 @@ impl Canvas {
                 }
                 labels.push((tensor, sr));
                 if !meta.drawable() {
-                    paint_unsupported(&painter, sr, &meta.dtype.name());
+                    paint_unsupported(&painter, sr, &format!("{}: not supported", meta.dtype.name()));
+                    continue;
+                }
+                if mapping.display == Display::Diff
+                    && let Some(Err(why)) = doc.store.reference().map(|r| r.pairs[tensor as usize])
+                {
+                    paint_unsupported(&painter, sr, why);
                     continue;
                 }
 
@@ -281,10 +296,9 @@ impl Canvas {
                 if geom.is_empty() {
                     continue;
                 }
-                let kind = geom.kind;
                 let stats: Option<Arc<TensorStats>> = match mapping.scope {
-                    Scope::Tensor => doc.store.stats(tensor, kind),
-                    Scope::Model => doc.pooled_stats(kind),
+                    Scope::Tensor => doc.store.stats(tensor, views[0].mode),
+                    Scope::Model => doc.pooled_stats(views[0].mode),
                 };
 
                 // The level whose texels are between half a pixel and one pixel on screen.
@@ -649,7 +663,7 @@ impl Canvas {
     }
 }
 
-fn paint_unsupported(painter: &egui::Painter, sr: Rect, dtype: &str) {
+fn paint_unsupported(painter: &egui::Painter, sr: Rect, text: &str) {
     let p = painter.with_clip_rect(sr.intersect(painter.clip_rect()));
     let stroke = Stroke::new(1.0, Color32::from_gray(58));
     let clip = p.clip_rect();
@@ -664,7 +678,7 @@ fn paint_unsupported(painter: &egui::Painter, sr: Rect, dtype: &str) {
         p.text(
             sr.intersect(clip).center(),
             Align2::CENTER_CENTER,
-            format!("{dtype}: not supported"),
+            text,
             FontId::proportional(12.0),
             Color32::from_gray(150),
         );

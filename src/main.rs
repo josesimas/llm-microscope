@@ -10,10 +10,12 @@ Usage: llm-microscope [FILE] [options]
 
   FILE                 a .safetensors or .gguf file to open
   --sample             open a small synthetic model
+  --compare FILE       show FILE's weights subtracted from those of the model opened
+  --sample-diff        open the synthetic model compared with a changed copy of it
   --screenshot PNG     save a picture of the window once loaded, then quit
   --select TEXT        fit the first tensor whose name contains TEXT
   --zoom N             screen pixels per weight (with --screenshot)
-  --display MODE       values | rgb | codes
+  --display MODE       values | rgb | codes | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
   --colormap NAME      grey | bluered | viridis | inferno
   --wait-build         with --screenshot: wait until all zoom levels are built
@@ -26,6 +28,8 @@ fn parse_args() -> Result<app::Options, String> {
         let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
         match a.as_str() {
             "--sample" => o.sample = true,
+            "--sample-diff" => o.sample_diff = true,
+            "--compare" => o.compare = Some(PathBuf::from(value("--compare")?)),
             "--screenshot" => o.screenshot = Some(PathBuf::from(value("--screenshot")?)),
             "--select" => o.select = Some(value("--select")?),
             "--zoom" => o.zoom = Some(value("--zoom")?.parse().map_err(|_| "--zoom needs a number".to_string())?),

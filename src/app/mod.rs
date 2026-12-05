@@ -4,10 +4,9 @@ mod canvas;
 mod panels;
 
 use canvas::{Canvas, ViewSettings};
-use llm_microscope::decode::DecodeKind;
 use llm_microscope::layout::{self, Layout};
 use llm_microscope::mapping::{self, Colormap, Display, Mapping};
-use llm_microscope::pyramid::{Aggregate, TensorStats, TileStore};
+use llm_microscope::pyramid::{Aggregate, TensorStats, TileStore, ViewMode};
 use llm_microscope::source::Model;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,34 +23,48 @@ pub struct Doc {
     pub store: TileStore,
     pub layout: Layout,
     pub path: PathBuf,
+    /// File of the model this one is compared with.
+    pub reference_path: Option<PathBuf>,
     opened: Instant,
     /// Model-wide statistics, recomputed when more tensors have reported theirs.
-    pooled: Mutex<HashMap<DecodeKind, Pooled>>,
+    pooled: Mutex<HashMap<ViewMode, Pooled>>,
 }
 
 impl Doc {
-    fn open(path: &Path, cache_root: &Path, ctx: &egui::Context, background: bool) -> anyhow::Result<Self> {
+    fn open(
+        path: &Path,
+        reference: Option<(PathBuf, Arc<Model>)>,
+        cache_root: &Path,
+        ctx: &egui::Context,
+        background: bool,
+    ) -> anyhow::Result<Self> {
         let model = Arc::new(Model::open(path)?);
         let layout = layout::layout(&model);
         let ctx = ctx.clone();
-        let store = TileStore::new(model.clone(), cache_root.to_owned(), Box::new(move || ctx.request_repaint()));
+        let (reference_path, reference) = reference.unzip();
+        let store = TileStore::with_reference(
+            model.clone(),
+            reference,
+            cache_root.to_owned(),
+            Box::new(move || ctx.request_repaint()),
+        );
         store.set_background(background);
         Ok(Self {
             model,
             store,
             layout,
             path: path.to_owned(),
+            reference_path,
             opened: Instant::now(),
             pooled: Mutex::new(HashMap::new()),
         })
     }
 
     /// Statistics of all tensors together, for the model-wide colour scale.
-    pub fn pooled_stats(&self, kind: DecodeKind) -> Option<Arc<TensorStats>> {
-        let p = self.store.progress();
-        let signature = p.stats_done + p.built * 1_000_003;
+    pub fn pooled_stats(&self, mode: ViewMode) -> Option<Arc<TensorStats>> {
+        let signature = self.store.stats_version();
         let mut cache = self.pooled.lock().unwrap();
-        if let Some((sig, stats)) = cache.get(&kind)
+        if let Some((sig, stats)) = cache.get(&mode)
             && *sig == signature
         {
             return stats.clone();
@@ -61,8 +74,8 @@ impl Doc {
             .tensors
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.drawable() && (kind == DecodeKind::Values || t.dtype.is_quantized()))
-            .filter_map(|(i, t)| Some((t.count, self.store.stats(i as u32, kind)?)))
+            .filter(|(_, t)| t.drawable() && (mode != ViewMode::Codes || t.dtype.is_quantized()))
+            .filter_map(|(i, t)| Some((t.count, self.store.stats(i as u32, mode)?)))
             .collect();
         let stats = if parts.is_empty() {
             None
@@ -70,7 +83,7 @@ impl Doc {
             let refs: Vec<(u64, &TensorStats)> = parts.iter().map(|(n, s)| (*n, s.as_ref())).collect();
             Some(Arc::new(mapping::pool(&refs)))
         };
-        cache.insert(kind, (signature, stats.clone()));
+        cache.insert(mode, (signature, stats.clone()));
         stats
     }
 }
@@ -89,6 +102,10 @@ struct Settings {
 pub struct Options {
     pub path: Option<PathBuf>,
     pub sample: bool,
+    /// A second model to compare the first with.
+    pub compare: Option<PathBuf>,
+    /// Open the sample model compared with its changed copy.
+    pub sample_diff: bool,
     /// Save a picture of the window to this file once everything has loaded, then quit.
     pub screenshot: Option<PathBuf>,
     /// Fit the first tensor whose name contains this text.
@@ -117,6 +134,8 @@ pub struct App {
     selected: Option<u32>,
     search: String,
     error: Option<String>,
+    /// A problem that did not close the model, shown in the status bar.
+    notice: Option<String>,
     cache_root: PathBuf,
     cache_size: Option<u64>,
     options: Options,
@@ -140,13 +159,6 @@ impl App {
             // Scripted runs start from defaults so that their pictures are reproducible.
             settings.mapping = Mapping::default();
             settings.view = ViewSettings::default();
-        }
-        if let Some(d) = &options.display {
-            settings.mapping.display = match d.as_str() {
-                "rgb" => Display::RgbTriples,
-                "codes" => Display::Codes,
-                _ => Display::Values,
-            };
         }
         if let Some(a) = &options.aggregate {
             settings.mapping.aggregate = match a.as_str() {
@@ -182,6 +194,7 @@ impl App {
             selected: None,
             search: String::new(),
             error: None,
+            notice: None,
             cache_root,
             cache_size: None,
             options,
@@ -189,21 +202,83 @@ impl App {
             export_requested: false,
             export_result: Arc::new(Mutex::new(None)),
         };
-        if app.options.sample {
+        if app.options.sample_diff {
+            app.open_sample_comparison(&cc.egui_ctx);
+        } else if app.options.sample {
             app.open_sample(&cc.egui_ctx);
         } else if let Some(p) = app.options.path.clone() {
             app.open(&p, &cc.egui_ctx);
         }
+        if let Some(p) = app.options.compare.clone() {
+            app.compare(Some(&p), &cc.egui_ctx);
+        }
+        if let Some(d) = &app.options.display {
+            app.settings.mapping.display = match d.as_str() {
+                "rgb" => Display::RgbTriples,
+                "codes" => Display::Codes,
+                "diff" => Display::Diff,
+                _ => Display::Values,
+            };
+        }
+        app.last_mapping = app.settings.mapping;
         app
     }
 
     fn open(&mut self, path: &Path, ctx: &egui::Context) {
+        self.load(path, None, ctx);
+    }
+
+    /// Compares the open model with the one in `reference`, or stops comparing. The view
+    /// stays where it is.
+    fn compare(&mut self, reference: Option<&Path>, ctx: &egui::Context) {
+        let Some(path) = self.doc.as_ref().map(|d| d.path.clone()) else { return };
+        let reference = match reference.map(|p| Model::open(p).map(|m| (p.to_owned(), Arc::new(m)))) {
+            Some(Ok(r)) => Some(r),
+            Some(Err(e)) => {
+                self.notice = Some(format!("Cannot compare: {e:#}"));
+                return;
+            }
+            None => None,
+        };
+        // Nothing to keep while the first view is still waiting to be fitted.
+        let settled = !self.canvas.fit_all && self.canvas.fit_tensor.is_none();
+        let (camera, selected) = (self.canvas.camera, self.selected);
+        self.load(&path, reference, ctx);
+        if self.doc.is_some() && settled {
+            self.canvas.camera = camera;
+            self.canvas.fit_all = false;
+            self.canvas.fit_tensor = None;
+            self.selected = selected;
+        }
+    }
+
+    fn compare_dialog(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .set_title("Compare with")
+            .add_filter("Model weights", &["safetensors", "gguf"])
+            .add_filter("All files", &["*"])
+            .pick_file();
+        if let Some(p) = picked {
+            self.compare(Some(&p), ctx);
+        }
+    }
+
+    fn open_sample_comparison(&mut self, ctx: &egui::Context) {
+        self.open_sample(ctx);
+        match llm_microscope::sample::write_variant_to_temp() {
+            Ok(p) => self.compare(Some(&p), ctx),
+            Err(e) => self.error = Some(format!("cannot write the sample model: {e:#}")),
+        }
+    }
+
+    fn load(&mut self, path: &Path, reference: Option<(PathBuf, Arc<Model>)>, ctx: &egui::Context) {
         let background = self.settings.background_build.unwrap_or(true);
         // Drop the old model first so that its worker threads stop.
         self.doc = None;
         self.canvas.clear();
         self.selected = None;
-        match Doc::open(path, &self.cache_root, ctx, background) {
+        self.notice = None;
+        match Doc::open(path, reference, &self.cache_root, ctx, background) {
             Ok(doc) => {
                 self.error = None;
                 let text = path.to_string_lossy().into_owned();
@@ -215,10 +290,18 @@ impl App {
                     self.selected = found.map(|i| i as u32);
                     self.canvas.fit_tensor = self.selected;
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                    "{} — LLM Microscope",
-                    doc.model.display_name()
-                )));
+                let mut title = doc.model.display_name();
+                match doc.store.reference() {
+                    Some(r) => {
+                        title += &format!(" − {}", r.model.display_name());
+                        self.settings.mapping.display = Display::Diff;
+                    }
+                    None if self.settings.mapping.display == Display::Diff => {
+                        self.settings.mapping.display = Display::Values;
+                    }
+                    None => {}
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} — LLM Microscope")));
                 self.doc = Some(doc);
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -244,7 +327,7 @@ impl App {
 
     fn clear_cache(&mut self, ctx: &egui::Context) {
         // Cache files of the open model are in use; close it, clear, and open it again.
-        let reopen = self.doc.take().map(|d| d.path);
+        let reopen = self.doc.take().map(|d| (d.path, d.reference_path));
         self.canvas.clear();
         if self.cache_root.exists()
             && let Err(e) = std::fs::remove_dir_all(&self.cache_root)
@@ -252,8 +335,11 @@ impl App {
             self.error = Some(format!("could not remove all cache files: {e}"));
         }
         self.cache_size = None;
-        if let Some(p) = reopen {
+        if let Some((p, reference)) = reopen {
+            let display = self.settings.mapping.display;
             self.open(&p, ctx);
+            self.compare(reference.as_deref(), ctx);
+            self.settings.mapping.display = display;
         }
     }
 
@@ -394,6 +480,11 @@ impl eframe::App for App {
             self.open(&p, &ctx);
         }
         self.keyboard(&ctx);
+        if self.settings.mapping.display == Display::Diff
+            && self.doc.as_ref().is_none_or(|d| d.store.reference().is_none())
+        {
+            self.settings.mapping.display = Display::Values;
+        }
         if self.settings.mapping != self.last_mapping {
             self.last_mapping = self.settings.mapping;
             self.mapping_gen += 1;

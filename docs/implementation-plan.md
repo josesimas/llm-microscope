@@ -342,3 +342,11 @@ Differences from the plan as written above:
 
 Measured on a 15.4 GB Q4_K_M file (26.9 billion weights): statistics for all 851 tensors in
 under 2 s, full pyramid pass in 34 s, reopen from cache in 0.3 s, cache 539 MB.
+
+### Comparing two models (added after M6)
+
+A second model can be opened as a reference. `ViewMode::Diff` subtracts it inside
+`pyramid::build::Reader`, so tiles, sampled statistics, stored zoom levels and the disk cache
+all work on the difference without further changes. Tensors are paired by name and shape
+(`pyramid::Reference`). Difference pyramids are built for the tensors on screen, not for the
+whole model in the background, and their cache files are keyed by both models.

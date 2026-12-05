@@ -1,9 +1,8 @@
 //! Per-tensor statistics: overall moments, a histogram, and for every zoom level the spread of
 //! each aggregate, which is what colour normalisation is based on.
 
-use super::build::Reader;
-use super::tile::{Accum, Geom, STORED_LEVEL, Texel, Tile, View, ViewMode};
-use crate::decode::DecodeKind;
+use super::build::{Reader, Reference};
+use super::tile::{Accum, Geom, STORED_LEVEL, Texel, Tile, View};
 use crate::source::Model;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -171,9 +170,9 @@ pub const HIST_BINS: usize = 256;
 /// figures, and small square patches for the per-level figures of the levels that are never
 /// stored. Levels from [`STORED_LEVEL`] up get a copy of the last sampled level until the
 /// pyramid is built.
-pub fn sample_stats(model: &Model, tensor: u32, kind: DecodeKind) -> Result<TensorStats> {
-    let mode = if kind == DecodeKind::Codes { ViewMode::Codes } else { ViewMode::Scalar };
-    let mut reader = Reader::new(model, View { tensor, mode })?;
+pub fn sample_stats(model: &Model, reference: Option<&Reference>, view: View) -> Result<TensorStats> {
+    let tensor = view.tensor;
+    let mut reader = Reader::with_reference(model, reference, view)?;
     let geom: Geom = reader.geom;
     let count = geom.count;
     if count == 0 {
@@ -284,13 +283,14 @@ pub fn sample_stats(model: &Model, tensor: u32, kind: DecodeKind) -> Result<Tens
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pyramid::ViewMode;
     use crate::pyramid::build::test_util::model_from_f32;
 
     #[test]
     fn small_tensor_stats_are_exact() {
         let values: Vec<f32> = (0..100).map(|v| v as f32).collect();
         let (_tmp, model) = model_from_f32(&[10, 10], &values);
-        let s = sample_stats(&model, 0, DecodeKind::Values).unwrap();
+        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar }).unwrap();
         assert!(s.exact);
         assert_eq!((s.min, s.max, s.mean), (0.0, 99.0, 49.5));
         assert!((s.std - 28.866).abs() < 0.01);
@@ -315,7 +315,7 @@ mod tests {
             })
             .collect();
         let (_tmp, model) = model_from_f32(&[600, 600], &values);
-        let s = sample_stats(&model, 0, DecodeKind::Values).unwrap();
+        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar }).unwrap();
         assert!(!s.exact);
         assert!(s.mean.abs() < 0.02);
         assert!((s.std - 0.2887).abs() < 0.02);
@@ -327,7 +327,7 @@ mod tests {
     #[test]
     fn constant_tensor_has_a_usable_histogram() {
         let (_tmp, model) = model_from_f32(&[4, 4], &[1.0; 16]);
-        let s = sample_stats(&model, 0, DecodeKind::Values).unwrap();
+        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar }).unwrap();
         assert_eq!(s.std, 0.0);
         assert!(s.hist.hi > s.hist.lo);
         assert_eq!(s.hist.bins.iter().sum::<u32>(), 16);

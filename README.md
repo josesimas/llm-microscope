@@ -64,6 +64,27 @@ The *Display* panel controls the picture:
 
 NaN is drawn magenta and infinity cyan, at every zoom level.
 
+## Comparing two models
+
+*File → Compare with…* opens a second model next to the one that is open, and the canvas then
+shows the difference: each weight of the open model minus the same weight of the other. From
+the command line: `llm-microscope a.gguf --compare b.gguf`. *File → Open sample comparison*
+shows it on the synthetic model.
+
+- Tensors are matched by name and must have the same shape. The stored types may differ, so a
+  Q4_K_M file can be compared with the Q8_0 or F16 file of the same model to see the
+  quantization error, or a fine-tune with its base.
+- Identical weights are drawn in the middle colour (white on the default map). Tensors without
+  a counterpart are hatched, with the reason.
+- The inspector gives the size of the difference (RMS) and how large that is relative to the
+  weights themselves; the status bar shows both values and their difference under the pointer.
+- With *Scale per: Tensor* every tensor gets its own colour scale, which shows the pattern of
+  change inside each tensor. Switch to *Model* to see which tensors changed most.
+- *Show* switches between the difference and the open model's own weights; *File → Stop
+  comparing* closes the second model.
+
+The layout is that of the open model; tensors that exist only in the other model are not shown.
+
 ## How it stays fast
 
 The model file is memory-mapped and never loaded. The 1:1 view and the first few zoom levels are
@@ -82,5 +103,4 @@ been processed, the view is drawn from a sample of its weights and the status ba
   Python package. Tensors of any other type (Q1_0 and MXFP4, for example) are drawn as hatched
   placeholders.
 
-Not supported yet: PyTorch pickle files, NumPy, ONNX, legacy GGML (pre-GGUF) files, and comparing
-two models. See `docs/implementation-plan.md`.
+Not supported yet: PyTorch pickle files, NumPy, ONNX and legacy GGML (pre-GGUF) files. See `docs/implementation-plan.md`.

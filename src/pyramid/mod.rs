@@ -6,6 +6,7 @@ pub mod stats;
 pub mod store;
 pub mod tile;
 
+pub use build::Reference;
 pub use stats::{Aggregate, TensorStats};
 pub use store::{BuildState, TileStore};
 pub use tile::{Geom, STORED_LEVEL, TILE, Texel, Tile, TileData, TileKey, View, ViewMode};

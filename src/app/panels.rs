@@ -3,7 +3,6 @@
 use super::App;
 use super::canvas::format_value;
 use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
-use llm_microscope::decode::DecodeKind;
 use llm_microscope::mapping::{Centre, Colormap, Curve, Display, Mapping, RangeMode, Scope};
 use llm_microscope::pyramid::disk::cache_size;
 use llm_microscope::pyramid::{Aggregate, BuildState, TensorStats, View, ViewMode};
@@ -46,6 +45,14 @@ impl App {
                     ui.close();
                     self.open_sample(&ctx);
                 }
+                if ui
+                    .button("Open sample comparison")
+                    .on_hover_text("The sample model compared with a copy in which a few tensors were changed.")
+                    .clicked()
+                {
+                    ui.close();
+                    self.open_sample_comparison(&ctx);
+                }
                 ui.menu_button("Recent", |ui| {
                     if self.settings.recent.is_empty() {
                         ui.weak("No recent files");
@@ -63,6 +70,23 @@ impl App {
                         self.open(&p, &ctx);
                     }
                 });
+                ui.separator();
+                if ui
+                    .add_enabled(self.doc.is_some(), egui::Button::new("Compare with…"))
+                    .on_hover_text(
+                        "Open a second model and show the difference: each weight of this model minus the same \
+                         weight of the other. Tensors are matched by name and must have the same shape.",
+                    )
+                    .clicked()
+                {
+                    ui.close();
+                    self.compare_dialog(&ctx);
+                }
+                let comparing = self.doc.as_ref().is_some_and(|d| d.store.reference().is_some());
+                if ui.add_enabled(comparing, egui::Button::new("Stop comparing")).clicked() {
+                    ui.close();
+                    self.compare(None, &ctx);
+                }
                 ui.separator();
                 if ui.add_enabled(self.doc.is_some(), egui::Button::new("Export view as PNG…")).clicked() {
                     ui.close();
@@ -151,6 +175,10 @@ impl App {
                     );
                     ui.separator();
                 }
+                if let Some(msg) = &self.notice {
+                    ui.colored_label(Color32::from_rgb(255, 120, 110), msg);
+                    ui.separator();
+                }
                 if let Some(msg) = self.export_result.lock().unwrap().clone() {
                     ui.weak(msg);
                     ui.separator();
@@ -163,6 +191,9 @@ impl App {
                             (None, _) => text += "   (padding)",
                             (_, Some(v)) => text += &format!("   value {}", format_value_exact(v)),
                             _ => {}
+                        }
+                        if let (Some(v), Some(o)) = (h.value, h.other) {
+                            text += &format!("   other {}   difference {}", format_value_exact(o), format_value_exact(v - o));
                         }
                         if let Some(c) = h.code {
                             text += &format!("   code {c}");
@@ -272,7 +303,7 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(4.0);
             ui.strong("Display");
-            mapping_controls(ui, &mut self.settings.mapping);
+            mapping_controls(ui, &mut self.settings.mapping, doc.store.reference().is_some());
             ui.separator();
 
             let shown = self.selected.or(self.canvas.hover.as_ref().map(|h| h.tensor));
@@ -284,12 +315,13 @@ impl App {
                 Some(t) => {
                     let meta = &doc.model.tensors[t as usize];
                     ui.add(egui::Label::new(RichText::new(&meta.name).monospace()).wrap());
-                    let kind = if self.settings.mapping.display == Display::Codes && meta.dtype.is_quantized() {
-                        DecodeKind::Codes
-                    } else {
-                        DecodeKind::Values
+                    let pair = doc.store.reference().map(|r| (r, r.pairs[t as usize]));
+                    let mode = match (self.settings.mapping.display, &pair) {
+                        (Display::Codes, _) if meta.dtype.is_quantized() => ViewMode::Codes,
+                        (Display::Diff, Some((_, Ok(_)))) => ViewMode::Diff,
+                        _ => ViewMode::Scalar,
                     };
-                    let stats = doc.store.stats(t, kind);
+                    let stats = doc.store.stats(t, mode);
                     egui::Grid::new("tensor-grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                         let mut kv = |k: &str, v: String| {
                             ui.weak(k);
@@ -297,7 +329,12 @@ impl App {
                             ui.end_row();
                         };
                         kv("Shape", meta.shape_string());
-                        kv("Type", meta.dtype.name());
+                        match pair.as_ref().and_then(|(r, _)| r.meta(t)).map(|o| o.dtype.name()) {
+                            Some(other) if other != meta.dtype.name() => {
+                                kv("Type", format!("{} − {}", meta.dtype.name(), other))
+                            }
+                            _ => kv("Type", meta.dtype.name()),
+                        }
                         kv("Weights", format!("{} ({})", meta.count, human_count(meta.count)));
                         kv("Size", human_bytes(meta.byte_len));
                         if meta.rows * meta.cols != meta.count || meta.shape.len() != 2 {
@@ -305,6 +342,14 @@ impl App {
                         }
                         if let Some(s) = &stats {
                             let approx = if s.exact { "" } else { " ≈" };
+                            if mode == ViewMode::Diff {
+                                // Size of the difference next to the size of the weights themselves.
+                                let rms = |s: &TensorStats| (s.mean * s.mean + s.std * s.std).sqrt();
+                                kv("Diff. RMS", format!("{}{approx}", format_value(rms(s))));
+                                if let Some(base) = doc.store.stats(t, ViewMode::Scalar).filter(|b| rms(b) > 0.0) {
+                                    kv("Relative", format!("{:.3} %{approx}", 100.0 * rms(s) / rms(&base)));
+                                }
+                            }
                             kv("Mean", format!("{}{approx}", format_value(s.mean)));
                             kv("Std dev", format!("{}{approx}", format_value(s.std)));
                             kv("Min", format!("{}{approx}", format_value(s.min)));
@@ -319,11 +364,21 @@ impl App {
                             }
                         }
                     });
+                    if mode == ViewMode::Diff {
+                        let same = stats.as_ref().is_some_and(|s| s.min == 0.0 && s.max == 0.0 && !s.has_nan);
+                        ui.weak(match (same, stats.as_ref().is_some_and(|s| s.exact)) {
+                            (true, true) => "Identical in both models.",
+                            (true, false) => "No difference in the sampled weights.",
+                            _ => "Figures are of the difference: this model minus the other.",
+                        });
+                    } else if let Some((_, Err(why))) = &pair {
+                        ui.weak(format!("Not compared: {why}."));
+                    }
                     if !meta.drawable() {
                         ui.weak("This tensor's type cannot be decoded, so it is not drawn.");
                     } else if let Some(s) = &stats {
                         if !s.exact {
-                            let state = doc.store.build_state(View { tensor: t, mode: ViewMode::Scalar });
+                            let state = doc.store.build_state(View { tensor: t, mode });
                             let note = match state {
                                 BuildState::Failed => "≈ from a sample; reading the full tensor failed.",
                                 _ => "≈ from a sample; exact once the tensor has been read in full.",
@@ -331,7 +386,12 @@ impl App {
                             ui.weak(note);
                         }
                         ui.add_space(4.0);
-                        histogram(ui, s, &self.settings.mapping, kind == DecodeKind::Codes);
+                        let what = match mode {
+                            ViewMode::Codes => "Codes",
+                            ViewMode::Diff => "Differences",
+                            _ => "Values",
+                        };
+                        histogram(ui, s, &self.settings.mapping, what);
                     } else {
                         ui.weak("Reading statistics…");
                     }
@@ -357,6 +417,10 @@ impl App {
                 kv("Size", human_bytes(doc.model.total_bytes()));
                 kv("Tensors", doc.model.tensors.len().to_string());
                 kv("Weights", format!("{} ({})", doc.model.total_weights(), human_count(doc.model.total_weights())));
+                if let Some(r) = doc.store.reference() {
+                    kv("Compared with", r.model.display_name());
+                    kv("Matched", format!("{} of {} tensors", r.paired(), doc.model.tensors.len()));
+                }
             });
             egui::CollapsingHeader::new("Weights by type").default_open(true).show(ui, |ui| {
                 let mut by_type: Vec<(String, u64)> = Vec::new();
@@ -391,7 +455,7 @@ fn format_value_exact(v: f32) -> String {
     if v != 0.0 && v.is_finite() && !(1e-4..1e6).contains(&v.abs()) { format!("{v:e}") } else { format!("{v}") }
 }
 
-fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping) {
+fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool) {
     egui::Grid::new("mapping-grid").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
         ui.label("Show");
         egui::ComboBox::from_id_salt("display")
@@ -399,6 +463,7 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping) {
                 Display::Values => "Weight values",
                 Display::RgbTriples => "RGB triples",
                 Display::Codes => "Quantization codes",
+                Display::Diff => "Difference",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut m.display, Display::Values, "Weight values");
@@ -407,6 +472,10 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping) {
                 ui.selectable_value(&mut m.display, Display::Codes, "Quantization codes").on_hover_text(
                     "The raw integers stored in quantized tensors, before scaling. Other tensors show their values.",
                 );
+                if comparing {
+                    ui.selectable_value(&mut m.display, Display::Diff, "Difference")
+                        .on_hover_text("Each weight of this model minus the same weight of the model compared with.");
+                }
             });
         ui.end_row();
 
@@ -475,7 +544,7 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping) {
 }
 
 /// Histogram of a sample of the weights, with the colour scale of the 1:1 view marked.
-fn histogram(ui: &mut egui::Ui, stats: &TensorStats, mapping: &Mapping, codes: bool) {
+fn histogram(ui: &mut egui::Ui, stats: &TensorStats, mapping: &Mapping, what: &str) {
     let hist = &stats.hist;
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(vec2(width, 96.0), Sense::hover());
@@ -511,7 +580,7 @@ fn histogram(ui: &mut egui::Ui, stats: &TensorStats, mapping: &Mapping, codes: b
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.small(format_value(hist.hi)));
     });
     let outside = hist.below + hist.above;
-    let mut note = if codes { "Codes".to_string() } else { "Values".to_string() };
+    let mut note = what.to_string();
     note += " in a sample of the weights; orange lines mark the colour scale at one weight per pixel.";
     if outside > 0 {
         note += &format!(" {outside} sampled values lie outside the plotted range.");

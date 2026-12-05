@@ -4,11 +4,10 @@
 //! The caller (the UI) never touches the model file. Each frame it calls [`TileStore::get`]
 //! for the tiles it wants to draw and [`TileStore::set_wanted`] with those it is missing.
 
-use super::build::{Reader, build_direct, build_preview, build_pyramid};
+use super::build::{Reader, Reference, build_direct, build_preview, build_pyramid};
 use super::disk::{self, PyramidFile};
 use super::stats::{TensorStats, sample_stats};
 use super::tile::{Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode};
-use crate::decode::DecodeKind;
 use crate::source::Model;
 use anyhow::Result;
 use lru::LruCache;
@@ -46,8 +45,8 @@ struct Shared {
     inflight: HashSet<TileKey>,
     failed: HashSet<TileKey>,
     views: HashMap<View, ViewState>,
-    stats: HashMap<(u32, DecodeKind), Arc<TensorStats>>,
-    stats_inflight: HashSet<(u32, DecodeKind)>,
+    stats: HashMap<View, Arc<TensorStats>>,
+    stats_inflight: HashSet<View>,
     /// Next tensor the background builder will look at.
     background_cursor: usize,
 }
@@ -59,7 +58,10 @@ struct TileCache {
 
 struct Inner {
     model: Arc<Model>,
+    reference: Option<Reference>,
     cache_dir: PathBuf,
+    /// Cache directory of the reference model; part of the identity of difference pyramids.
+    reference_dir: PathBuf,
     shared: Mutex<Shared>,
     wake: Condvar,
     tiles: Mutex<TileCache>,
@@ -67,6 +69,7 @@ struct Inner {
     background: AtomicBool,
     built: AtomicU64,
     stats_done: AtomicU64,
+    stats_version: AtomicU64,
     drawable: u64,
     started: std::time::Instant,
     repaint: Box<dyn Fn() + Send + Sync>,
@@ -86,20 +89,35 @@ pub struct TileStore {
     inner: Arc<Inner>,
 }
 
-fn stats_key(view: View) -> (u32, DecodeKind) {
-    let kind = if view.mode == ViewMode::Codes { DecodeKind::Codes } else { DecodeKind::Values };
-    (view.tensor, kind)
+/// The view whose statistics colour `view`: RGB channels share those of the plain values.
+fn stats_key(view: View) -> View {
+    let mode = if matches!(view.mode, ViewMode::Rgb(_)) { ViewMode::Scalar } else { view.mode };
+    View { tensor: view.tensor, mode }
 }
 
 impl TileStore {
     /// Starts the worker threads. `cache_root` is the directory shared by all models;
     /// `repaint` is called from worker threads whenever new data is ready.
     pub fn new(model: Arc<Model>, cache_root: PathBuf, repaint: Box<dyn Fn() + Send + Sync>) -> Self {
+        Self::with_reference(model, None, cache_root, repaint)
+    }
+
+    /// As [`TileStore::new`], with a second model that [`ViewMode::Diff`] views subtract.
+    pub fn with_reference(
+        model: Arc<Model>,
+        reference: Option<Arc<Model>>,
+        cache_root: PathBuf,
+        repaint: Box<dyn Fn() + Send + Sync>,
+    ) -> Self {
         let drawable = model.tensors.iter().filter(|t| t.drawable()).count() as u64;
         let cache_dir = disk::model_cache_dir(&cache_root, &model);
+        let reference_dir = reference.as_ref().map(|r| disk::model_cache_dir(&cache_root, r)).unwrap_or_default();
+        let reference = reference.map(|r| Reference::new(&model, r));
         let inner = Arc::new(Inner {
             model,
+            reference,
             cache_dir,
+            reference_dir,
             shared: Mutex::new(Shared::default()),
             wake: Condvar::new(),
             tiles: Mutex::new(TileCache { lru: LruCache::unbounded(), bytes: 0 }),
@@ -107,6 +125,7 @@ impl TileStore {
             background: AtomicBool::new(true),
             built: AtomicU64::new(0),
             stats_done: AtomicU64::new(0),
+            stats_version: AtomicU64::new(0),
             drawable,
             started: std::time::Instant::now(),
             repaint,
@@ -154,8 +173,19 @@ impl TileStore {
         }
     }
 
-    pub fn stats(&self, tensor: u32, kind: DecodeKind) -> Option<Arc<TensorStats>> {
-        self.inner.shared.lock().unwrap().stats.get(&(tensor, kind)).cloned()
+    /// The model that difference views subtract, with the pairing of its tensors.
+    pub fn reference(&self) -> Option<&Reference> {
+        self.inner.reference.as_ref()
+    }
+
+    /// Statistics of what `mode` shows of a tensor.
+    pub fn stats(&self, tensor: u32, mode: ViewMode) -> Option<Arc<TensorStats>> {
+        self.inner.shared.lock().unwrap().stats.get(&stats_key(View { tensor, mode })).cloned()
+    }
+
+    /// Changes whenever the statistics of any tensor change.
+    pub fn stats_version(&self) -> u64 {
+        self.inner.stats_version.load(Ordering::Relaxed)
     }
 
     pub fn build_state(&self, view: View) -> BuildState {
@@ -279,30 +309,31 @@ impl Inner {
             if let Some(p) = pyramid {
                 return p.read_tile(key.level, key.tx, key.ty);
             }
-            let mut reader = Reader::new(&self.model, key.view)?;
+            let mut reader = Reader::with_reference(&self.model, self.reference.as_ref(), key.view)?;
             return build_preview(&mut reader, key.level, key.tx, key.ty);
         }
-        let mut reader = Reader::new(&self.model, key.view)?;
+        let mut reader = Reader::with_reference(&self.model, self.reference.as_ref(), key.view)?;
         build_direct(&mut reader, key.level, key.tx, key.ty)
     }
 
     /// Computes sampled statistics unless they exist or another thread is on it.
-    fn ensure_stats(&self, key: (u32, DecodeKind)) {
+    fn ensure_stats(&self, key: View) {
         {
             let mut s = self.shared.lock().unwrap();
             if s.stats.contains_key(&key) || !s.stats_inflight.insert(key) {
                 return;
             }
         }
-        let stats = sample_stats(&self.model, key.0, key.1).unwrap_or_else(|e| {
-            log::warn!("statistics for tensor {} failed: {e:#}", key.0);
+        let stats = sample_stats(&self.model, self.reference.as_ref(), key).unwrap_or_else(|e| {
+            log::warn!("statistics for tensor {} failed: {e:#}", key.tensor);
             TensorStats::default()
         });
         let mut s = self.shared.lock().unwrap();
         s.stats_inflight.remove(&key);
         // A finished build may have stored exact statistics meanwhile; keep those.
         s.stats.entry(key).or_insert_with(|| Arc::new(stats));
-        if key.1 == DecodeKind::Values {
+        self.stats_version.fetch_add(1, Ordering::Relaxed);
+        if key.mode == ViewMode::Scalar {
             self.stats_done.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -313,7 +344,7 @@ impl Inner {
             (0..self.model.tensors.len() as u32).filter(|&i| self.model.tensors[i as usize].drawable()).collect();
         drawable.par_iter().for_each(|&t| {
             if !self.stopping() {
-                self.ensure_stats((t, DecodeKind::Values));
+                self.ensure_stats(View { tensor: t, mode: ViewMode::Scalar });
                 (self.repaint)();
             }
         });
@@ -351,6 +382,7 @@ impl Inner {
                         if let Some(old) = s.stats.get(&key) {
                             let exact = old.with_exact(p.top, p.first_level, &p.levels);
                             s.stats.insert(key, Arc::new(exact));
+                            self.stats_version.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     s.views.insert(view, ViewState::Built(pyramid));
@@ -406,7 +438,11 @@ impl Inner {
         if geom.is_empty() || geom.max_level() < STORED_LEVEL {
             return Ok(None);
         }
-        let path = disk::pyramid_path(&self.cache_dir, meta, view.mode);
+        let minus = match (view.mode, &self.reference) {
+            (ViewMode::Diff, Some(r)) => r.meta(view.tensor).map(|other| (self.reference_dir.as_path(), other)),
+            _ => None,
+        };
+        let path = disk::pyramid_path(&self.cache_dir, meta, view.mode, minus);
         if path.exists() {
             match PyramidFile::open(&path) {
                 Ok(p) => return Ok(Some(Arc::new(p))),
@@ -414,7 +450,7 @@ impl Inner {
             }
         }
         let cancel = || self.stopping();
-        let Some(built) = build_pyramid(&self.model, view, &cancel)? else { return Ok(None) };
+        let Some(built) = build_pyramid(&self.model, self.reference.as_ref(), view, &cancel)? else { return Ok(None) };
         disk::write(&path, &built)?;
         Ok(Some(Arc::new(PyramidFile::open(&path)?)))
     }
@@ -460,7 +496,7 @@ mod tests {
             store.get(top).filter(|t| !t.preview)
         });
         assert_eq!(exact.texel(0, 0).n, 500 * 400);
-        let stats = store.stats(0, DecodeKind::Values).unwrap();
+        let stats = store.stats(0, ViewMode::Scalar).unwrap();
         assert!(stats.exact);
         assert_eq!(stats.min, -1.0);
         assert_eq!(store.progress().built, 1);
@@ -474,6 +510,53 @@ mod tests {
         store.set_wanted(vec![top], vec![]);
         let again = wait_for(|| store.get(top).filter(|t| !t.preview));
         assert_eq!(*again, *exact);
+    }
+
+    #[test]
+    fn difference_views_subtract_the_reference() {
+        let n = 300 * 200;
+        let a: Vec<f32> = (0..n).map(|i| ((i * 7) % 31) as f32 / 10.0).collect();
+        let b: Vec<f32> = a.iter().enumerate().map(|(i, v)| if i / 200 == 5 { v - 2.0 } else { *v }).collect();
+        let (_ta, ma) = model_from_f32(&[300, 200], &a);
+        let (_tb, mb) = model_from_f32(&[300, 200], &b);
+        let cache = tempfile::tempdir().unwrap();
+        let store =
+            TileStore::with_reference(Arc::new(ma), Some(Arc::new(mb)), cache.path().to_owned(), Box::new(|| {}));
+        assert_eq!(store.reference().unwrap().paired(), 1);
+        let view = View { tensor: 0, mode: ViewMode::Diff };
+        let k0 = TileKey { view, level: 0, tx: 0, ty: 0 };
+        let top = TileKey { view, level: 9, tx: 0, ty: 0 };
+        store.set_wanted(vec![k0, top], vec![view]);
+        let t0 = wait_for(|| store.get(k0));
+        // Only row 5 differs, by exactly 2.
+        assert_eq!((t0.texel(3, 4).mean, t0.texel(3, 5).mean, t0.texel(199, 5).mean), (0.0, 2.0, 2.0));
+        wait_for(|| (store.build_state(view) == BuildState::Built).then_some(()));
+        let exact = wait_for(|| {
+            store.set_wanted(vec![top], vec![view]);
+            store.get(top).filter(|t| !t.preview)
+        });
+        let t = exact.texel(0, 0);
+        assert_eq!((t.min, t.max, t.n), (0.0, 2.0, n as u32));
+        assert!((t.mean - 2.0 / 300.0).abs() < 1e-6);
+        let stats = store.stats(0, ViewMode::Diff).unwrap();
+        assert!(stats.exact && stats.max == 2.0);
+        // The plain view of the same tensor is unaffected.
+        let plain = TileKey { view: View { tensor: 0, mode: ViewMode::Scalar }, level: 0, tx: 0, ty: 0 };
+        store.set_wanted(vec![plain], vec![]);
+        assert_eq!(wait_for(|| store.get(plain)).texel(3, 5).mean, a[5 * 200 + 3]);
+    }
+
+    #[test]
+    fn difference_needs_a_counterpart() {
+        let (_ta, ma) = model_from_f32(&[4, 4], &[0.5; 16]);
+        let (_tb, mb) = model_from_f32(&[2, 8], &[0.5; 16]);
+        let cache = tempfile::tempdir().unwrap();
+        let store =
+            TileStore::with_reference(Arc::new(ma), Some(Arc::new(mb)), cache.path().to_owned(), Box::new(|| {}));
+        assert_eq!(store.reference().unwrap().pairs[0], Err("shape differs"));
+        let key = TileKey { view: View { tensor: 0, mode: ViewMode::Diff }, level: 0, tx: 0, ty: 0 };
+        store.set_wanted(vec![key], vec![]);
+        wait_for(|| store.failed(key).then_some(()));
     }
 
     #[test]

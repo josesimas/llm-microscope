@@ -14,6 +14,8 @@ pub enum Display {
     RgbTriples,
     /// Raw quantization codes of block-quantized tensors.
     Codes,
+    /// Each weight minus the same weight of the model compared with.
+    Diff,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

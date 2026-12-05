@@ -1,26 +1,86 @@
 //! Making tiles: directly from the weights, by reducing four child tiles, or by sampling.
 
-use super::tile::{Accum, Geom, Planes, STORED_LEVEL, TILE, Texel, Tile, TileData, View};
-use crate::decode::decode_range;
-use crate::source::{DType, Model};
-use anyhow::Result;
+use super::tile::{Accum, Geom, Planes, STORED_LEVEL, TILE, Texel, Tile, TileData, View, ViewMode};
+use crate::decode::{DecodeKind, decode_range};
+use crate::source::{DType, Model, TensorMeta};
+use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
+
+/// A second model to compare with: [`ViewMode::Diff`] shows each weight minus the weight at
+/// the same position of the tensor with the same name in this model.
+pub struct Reference {
+    pub model: Arc<Model>,
+    /// For each tensor of the main model its counterpart here, or why it has none.
+    pub pairs: Vec<Result<u32, &'static str>>,
+}
+
+impl Reference {
+    /// Pairs tensors by name. A pair must have the same shape; the stored types may differ.
+    pub fn new(model: &Model, reference: Arc<Model>) -> Self {
+        let pairs = {
+            let by_name: HashMap<&str, u32> =
+                reference.tensors.iter().enumerate().map(|(i, t)| (t.name.as_str(), i as u32)).collect();
+            model
+                .tensors
+                .iter()
+                .map(|t| {
+                    let &i = by_name.get(t.name.as_str()).ok_or("not in the other model")?;
+                    let other = &reference.tensors[i as usize];
+                    if other.shape != t.shape {
+                        Err("shape differs")
+                    } else if !t.drawable() || !other.drawable() {
+                        Err("type not supported")
+                    } else {
+                        Ok(i)
+                    }
+                })
+                .collect()
+        };
+        Self { model: reference, pairs }
+    }
+
+    /// The counterpart of tensor `tensor` of the main model.
+    pub fn meta(&self, tensor: u32) -> Option<&TensorMeta> {
+        let i = *self.pairs.get(tensor as usize)?.as_ref().ok()?;
+        self.model.tensors.get(i as usize)
+    }
+
+    pub fn paired(&self) -> usize {
+        self.pairs.iter().filter(|p| p.is_ok()).count()
+    }
+}
 
 /// Reads rows of one tensor view.
 pub struct Reader<'a> {
     bytes: &'a [u8],
     dtype: DType,
+    /// Stored bytes and type of the tensor to subtract, for [`ViewMode::Diff`].
+    minus: Option<(&'a [u8], DType)>,
     pub geom: Geom,
     tmp: Vec<f32>,
 }
 
 impl<'a> Reader<'a> {
     pub fn new(model: &'a Model, view: View) -> Result<Self> {
+        Self::with_reference(model, None, view)
+    }
+
+    /// `reference` is needed for [`ViewMode::Diff`] only.
+    pub fn with_reference(model: &'a Model, reference: Option<&'a Reference>, view: View) -> Result<Self> {
         let meta = &model.tensors[view.tensor as usize];
+        let minus = if view.mode == ViewMode::Diff {
+            let reference = reference.context("no model to compare with")?;
+            let other = reference.meta(view.tensor).context("tensor has no counterpart")?;
+            Some((reference.model.tensor_bytes(other)?, other.dtype))
+        } else {
+            None
+        };
         Ok(Self {
             bytes: model.tensor_bytes(meta)?,
             dtype: meta.dtype,
+            minus,
             geom: Geom::new(meta, view.mode),
             tmp: Vec::new(),
         })
@@ -28,7 +88,15 @@ impl<'a> Reader<'a> {
 
     /// Reads weights `start..` in flattened tensor order, ignoring the view's stride.
     pub fn read_flat(&mut self, start: u64, out: &mut [f32]) -> Result<()> {
-        decode_range(self.bytes, self.dtype, self.geom.kind, start, out)
+        decode_range(self.bytes, self.dtype, self.geom.kind, start, out)?;
+        if let Some((bytes, dtype)) = self.minus {
+            self.tmp.resize(out.len(), 0.0);
+            decode_range(bytes, dtype, DecodeKind::Values, start, &mut self.tmp)?;
+            for (o, b) in out.iter_mut().zip(&self.tmp) {
+                *o -= *b;
+            }
+        }
+        Ok(())
     }
 
     /// Reads view cells `c0 .. c0 + out.len()` of row `r`. Returns how many of them exist;
@@ -42,7 +110,7 @@ impl<'a> Reader<'a> {
         // Cell i is valid when first + i * stride + chan < count.
         let valid = ((g.count - first - g.chan).div_ceil(g.stride)).min(out.len() as u64) as usize;
         if g.stride == 1 {
-            decode_range(self.bytes, self.dtype, g.kind, first, &mut out[..valid])?;
+            self.read_flat(first, &mut out[..valid])?;
         } else {
             let stride = g.stride as usize;
             let need = ((valid * stride) as u64).min(g.count - first) as usize;
@@ -177,7 +245,12 @@ pub struct BuiltPyramid {
 
 /// Builds all stored levels of a view. Returns `None` when the view is too small to have any.
 /// `cancel` is polled between tiles.
-pub fn build_pyramid(model: &Model, view: View, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Option<BuiltPyramid>> {
+pub fn build_pyramid(
+    model: &Model,
+    reference: Option<&Reference>,
+    view: View,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<BuiltPyramid>> {
     let geom = Geom::new(&model.tensors[view.tensor as usize], view.mode);
     let max_level = geom.max_level();
     if geom.is_empty() || max_level < STORED_LEVEL {
@@ -188,7 +261,7 @@ pub fn build_pyramid(model: &Model, view: View, cancel: &(dyn Fn() -> bool + Syn
     let base: Vec<((u32, u32), Tile)> = coords
         .par_iter()
         .map_init(
-            || Reader::new(model, view),
+            || Reader::with_reference(model, reference, view),
             |reader, &(tx, ty)| -> Result<Option<((u32, u32), Tile)>> {
                 if cancel() {
                     anyhow::bail!("cancelled");
@@ -297,7 +370,7 @@ mod tests {
         let mut values = pseudo(64 * 64);
         values[1234] = f32::NAN;
         let (_tmp, model) = model_from_f32(&[64, 64], &values);
-        let p = build_pyramid(&model, SCALAR, &|| false).unwrap().unwrap();
+        let p = build_pyramid(&model, None, SCALAR, &|| false).unwrap().unwrap();
         let top = &p.tiles[&(p.max_level, 0, 0)];
         let t = top.texel(0, 0);
         assert_eq!(t.n, 64 * 64 - 1);

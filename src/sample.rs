@@ -44,12 +44,58 @@ fn matrix(rng: &mut Rng, rows: usize, cols: usize, std: f32) -> Vec<f32> {
     out
 }
 
+/// Changes made to the second sample model, the one to compare the first with: a low-rank
+/// update, a block of retrained rows, a few new embedding rows and faint noise. Everything
+/// else is left identical.
+fn tweak(name: &str, w: &mut [f32], cols: usize, rng: &mut Rng) {
+    let rows = w.len() / cols;
+    match name {
+        "layers.1.attn.q.weight" => {
+            let u: Vec<f32> = (0..rows).map(|_| rng.gauss()).collect();
+            let v: Vec<f32> = (0..cols).map(|_| rng.gauss()).collect();
+            for (r, row) in w.chunks_mut(cols).enumerate() {
+                for (c, x) in row.iter_mut().enumerate() {
+                    *x += 0.004 * u[r] * v[c];
+                }
+            }
+        }
+        "layers.3.mlp.up.weight" => w.iter_mut().for_each(|x| *x += 0.002 * rng.gauss()),
+        "layers.5.attn.v.weight" => {
+            for row in w.chunks_mut(cols).skip(160).take(48) {
+                row.iter_mut().for_each(|x| *x += 0.03 * rng.gauss());
+            }
+        }
+        "token_embd.weight" => {
+            for r in [7, 300, 301, 302, 1200] {
+                w[r * cols..(r + 1) * cols].iter_mut().for_each(|x| *x += 0.05 * rng.gauss());
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Builds the sample model as safetensors bytes.
 pub fn build() -> Vec<u8> {
+    build_with(false)
+}
+
+/// A copy of the sample model with a few tensors changed and one missing, for trying the
+/// comparison of two models.
+pub fn build_variant() -> Vec<u8> {
+    build_with(true)
+}
+
+fn build_with(variant: bool) -> Vec<u8> {
     const D: usize = 256;
     const VOCAB: usize = 1500;
     const LAYERS: usize = 6;
     let mut rng = Rng(0x1234_5678_9ABC_DEF1);
+    let mut other = Rng(0x0F1E_2D3C_4B5A_6978);
+    let mut tweak = |name: &str, w: &mut [f32], cols: usize| {
+        if variant {
+            tweak(name, w, cols, &mut other);
+        }
+    };
     let mut owned: Vec<(String, &'static str, Vec<u64>, Vec<u8>)> = Vec::new();
 
     // Embedding: every row has its own scale, frequent tokens (low ids) larger.
@@ -60,6 +106,7 @@ pub fn build() -> Vec<u8> {
             embed.push(scale * rng.gauss());
         }
     }
+    tweak("token_embd.weight", &mut embed, D);
     owned.push(("token_embd.weight".into(), "F16", vec![VOCAB as u64, D as u64], f16_bytes(&embed)));
 
     for layer in 0..LAYERS {
@@ -75,9 +122,12 @@ pub fn build() -> Vec<u8> {
             if layer == 4 && name == "attn.o" {
                 w.fill(0.0); // a tensor that was never trained
             }
-            owned.push((format!("{p}.{name}.weight"), "F32", vec![D as u64, D as u64], f32_bytes(&w)));
+            let name = format!("{p}.{name}.weight");
+            tweak(&name, &mut w, D);
+            owned.push((name, "F32", vec![D as u64, D as u64], f32_bytes(&w)));
         }
-        let up = matrix(&mut rng, 4 * D, D, 0.03);
+        let mut up = matrix(&mut rng, 4 * D, D, 0.03);
+        tweak(&format!("{p}.mlp.up.weight"), &mut up, D);
         owned.push((format!("{p}.mlp.up.weight"), "F16", vec![4 * D as u64, D as u64], f16_bytes(&up)));
         // A block of rows that learned something larger.
         let mut down = matrix(&mut rng, D, 4 * D, 0.03);
@@ -91,6 +141,9 @@ pub fn build() -> Vec<u8> {
         owned.push((format!("{p}.mlp.up.bias"), "F32", vec![4 * D as u64], f32_bytes(&bias)));
         for norm in ["norm1", "norm2"] {
             let gain: Vec<f32> = (0..D).map(|_| 1.0 + 0.05 * rng.gauss()).collect();
+            if variant && layer == 5 && norm == "norm2" {
+                continue;
+            }
             owned.push((format!("{p}.{norm}.weight"), "F32", vec![D as u64], f32_bytes(&gain)));
         }
     }
@@ -109,6 +162,13 @@ pub fn write_to_temp() -> Result<PathBuf> {
     Ok(path)
 }
 
+/// Writes the changed copy of the sample model to the temporary directory.
+pub fn write_variant_to_temp() -> Result<PathBuf> {
+    let path = std::env::temp_dir().join("llm-microscope-sample-changed.safetensors");
+    std::fs::write(&path, build_variant())?;
+    Ok(path)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -117,5 +177,25 @@ mod tests {
         let (tensors, meta) = crate::source::safetensors::parse(&bytes, 0).unwrap();
         assert_eq!(tensors.len(), 1 + 6 * 9 + 1);
         assert_eq!(meta.len(), 1);
+    }
+
+    #[test]
+    fn variant_differs_in_a_few_tensors() {
+        let (a, b) = (super::build(), super::build_variant());
+        let (ta, _) = crate::source::safetensors::parse(&a, 0).unwrap();
+        let (tb, _) = crate::source::safetensors::parse(&b, 0).unwrap();
+        assert_eq!(tb.len(), ta.len() - 1);
+        let bytes = |file: &[u8], t: &crate::source::TensorMeta| {
+            file[t.offset as usize..(t.offset + t.byte_len) as usize].to_vec()
+        };
+        let changed: Vec<&str> = ta
+            .iter()
+            .filter(|t| tb.iter().find(|o| o.name == t.name).is_some_and(|o| bytes(&a, t) != bytes(&b, o)))
+            .map(|t| t.name.as_str())
+            .collect();
+        assert_eq!(
+            changed,
+            ["token_embd.weight", "layers.1.attn.q.weight", "layers.3.mlp.up.weight", "layers.5.attn.v.weight"]
+        );
     }
 }

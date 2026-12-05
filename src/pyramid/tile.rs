@@ -21,6 +21,8 @@ pub enum ViewMode {
     Rgb(u8),
     /// Raw quantization codes instead of reconstructed values.
     Codes,
+    /// Each weight minus the same weight of the reference model.
+    Diff,
 }
 
 /// A tensor seen through a [`ViewMode`].
@@ -50,7 +52,7 @@ pub struct Geom {
 impl Geom {
     pub fn new(meta: &TensorMeta, mode: ViewMode) -> Self {
         let (stride, chan, kind) = match mode {
-            ViewMode::Scalar => (1, 0, DecodeKind::Values),
+            ViewMode::Scalar | ViewMode::Diff => (1, 0, DecodeKind::Values),
             ViewMode::Rgb(c) => (3, c.min(2) as u64, DecodeKind::Values),
             ViewMode::Codes => (1, 0, DecodeKind::Codes),
         };
