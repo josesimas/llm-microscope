@@ -22,11 +22,15 @@ pub struct ViewSettings {
     pub outlines: bool,
     pub values: bool,
     pub minimap: bool,
+    /// Draw the weights as columns in 3D instead of flat.
+    pub columns: bool,
+    /// Height of the columns, as a multiple of the usual.
+    pub column_height: f32,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        Self { labels: true, outlines: true, values: true, minimap: true }
+        Self { labels: true, outlines: true, values: true, minimap: true, columns: false, column_height: 1.0 }
     }
 }
 
@@ -166,13 +170,13 @@ impl Default for Canvas {
 }
 
 /// The activations of the selected token for `tensor`, with the number that identifies them.
-fn activation(doc: &Doc, tensor: u32) -> Option<(u32, Scale)> {
+pub(super) fn activation(doc: &Doc, tensor: u32) -> Option<(u32, Scale)> {
     let a = doc.store.activations()?;
     Some((a.epoch, a.scales.get(tensor as usize)?.clone()?))
 }
 
 /// The views drawn for a tensor: one, or the three channels when `rgb` asks for RGB triples.
-fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
+pub(super) fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
     let meta = &doc.model.tensors[tensor as usize];
     let v = |mode| View { tensor, mode };
     let mode = match display {
@@ -212,7 +216,7 @@ impl Canvas {
         self.fit_tensor = None;
     }
 
-    fn min_zoom(&self, doc: &Doc) -> f64 {
+    pub(super) fn min_zoom(&self, doc: &Doc) -> f64 {
         Camera::fit_zoom(&doc.layout.bounds, self.rect.width() as f64, self.rect.height() as f64) * 0.5
     }
 
@@ -233,6 +237,46 @@ impl Canvas {
         self.camera.to_world((p.x - c.x) as f64, (p.y - c.y) as f64)
     }
 
+    /// Handles a pending request to fit the whole model or one tensor in a view of `vw` × `vh`.
+    pub(super) fn apply_fit(&mut self, doc: &Doc, vw: f64, vh: f64) {
+        if let Some(t) = self.fit_tensor.take()
+            && let Some(r) = doc.layout.rects.get(t as usize).copied().flatten()
+        {
+            self.camera.fit(&r, vw, vh);
+            self.fit_all = false;
+        }
+        if self.fit_all && vw > 1.0 && vh > 1.0 {
+            self.camera.fit(&doc.layout.bounds, vw, vh);
+            self.fit_all = false;
+        }
+    }
+
+    /// What lies at a point of the layout.
+    pub(super) fn hover_at(&self, doc: &Doc, mapping: &Mapping, wx: f64, wy: f64) -> Option<Hover> {
+        let (t, row, col) = doc.layout.hit(wx, wy)?;
+        let meta = &doc.model.tensors[t as usize];
+        let index = Some(row * meta.cols + col).filter(|&i| i < meta.count);
+        let read = |model: &Model, meta: &TensorMeta, kind| {
+            let bytes = model.tensor_bytes(meta).ok()?;
+            let mut out = [0f32; 1];
+            decode_range(bytes, meta.dtype, kind, index?, &mut out).ok()?;
+            Some(out[0])
+        };
+        let value = if meta.drawable() { read(&doc.model, meta, DecodeKind::Values) } else { None };
+        let code = if meta.dtype.is_quantized() { read(&doc.model, meta, DecodeKind::Codes) } else { None };
+        let other = doc
+            .store
+            .reference()
+            .and_then(|r| read(&r.model, r.meta(t)?, DecodeKind::Values))
+            .filter(|_| mapping.display == Display::Diff);
+        let input = match activation(doc, t).filter(|_| mapping.display == Display::Contribution) {
+            Some((_, Scale::Cols(x))) => x.get(col as usize).copied(),
+            Some((_, Scale::Row(r))) => Some((r == row) as u8 as f32),
+            None => None,
+        };
+        Some(Hover { tensor: t, row, col, index, value, code, other, input })
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -250,16 +294,7 @@ impl Canvas {
         painter.rect_filled(rect, 0.0, BACKGROUND);
         let (vw, vh) = (rect.width() as f64, rect.height() as f64);
 
-        if let Some(t) = self.fit_tensor.take()
-            && let Some(r) = doc.layout.rects.get(t as usize).copied().flatten()
-        {
-            self.camera.fit(&r, vw, vh);
-            self.fit_all = false;
-        }
-        if self.fit_all && vw > 1.0 && vh > 1.0 {
-            self.camera.fit(&doc.layout.bounds, vw, vh);
-            self.fit_all = false;
-        }
+        self.apply_fit(doc, vw, vh);
 
         // ---- input -------------------------------------------------------------------------
         let min_zoom = self.min_zoom(doc);
@@ -283,29 +318,7 @@ impl Canvas {
         self.hover = None;
         if let Some(p) = response.hover_pos() {
             let (wx, wy) = self.screen_to_world(p);
-            if let Some((t, row, col)) = doc.layout.hit(wx, wy) {
-                let meta = &doc.model.tensors[t as usize];
-                let index = Some(row * meta.cols + col).filter(|&i| i < meta.count);
-                let read = |model: &Model, meta: &TensorMeta, kind| {
-                    let bytes = model.tensor_bytes(meta).ok()?;
-                    let mut out = [0f32; 1];
-                    decode_range(bytes, meta.dtype, kind, index?, &mut out).ok()?;
-                    Some(out[0])
-                };
-                let value = if meta.drawable() { read(&doc.model, meta, DecodeKind::Values) } else { None };
-                let code = if meta.dtype.is_quantized() { read(&doc.model, meta, DecodeKind::Codes) } else { None };
-                let other = doc
-                    .store
-                    .reference()
-                    .and_then(|r| read(&r.model, r.meta(t)?, DecodeKind::Values))
-                    .filter(|_| mapping.display == Display::Diff);
-                let input = match activation(doc, t).filter(|_| mapping.display == Display::Contribution) {
-                    Some((_, Scale::Cols(x))) => x.get(col as usize).copied(),
-                    Some((_, Scale::Row(r))) => Some((r == row) as u8 as f32),
-                    None => None,
-                };
-                self.hover = Some(Hover { tensor: t, row, col, index, value, code, other, input });
-            }
+            self.hover = self.hover_at(doc, mapping, wx, wy);
         }
         if response.clicked() {
             *selected = self.hover.as_ref().map(|h| h.tensor);

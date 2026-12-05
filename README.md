@@ -67,6 +67,24 @@ The *Display* panel controls the picture:
 
 NaN is drawn magenta and infinity cyan, at every zoom level.
 
+## The 3D view
+
+*View → 3D columns*, or *3D columns* in the *Display* panel, stands the picture up: every weight
+is a column as high as its value, in the colour it has in the flat view. Positive weights rise
+from the ground and negative ones sink below it. Zoomed out, a column stands for a group of
+weights and its height is what *Zoomed out* makes of them, so RMS and the other magnitudes rise
+from the low end of the colour scale. *Height* stretches or flattens the columns.
+
+- Drag to turn the view and to look from higher or lower.
+- Right-drag, middle-drag or Shift-drag to move over the ground; the arrow keys work too.
+- Scroll to zoom. Columns stay a few pixels wide, so zooming in shows finer ones until each
+  is a single weight.
+- Point at a tensor for its details, click to select it, double-click to fit it.
+
+Everything in the *Display* panel applies as in the flat view, and so do comparing two models,
+running a prompt and exporting a video. The flat view's tensor names, written values and minimap
+are not drawn in 3D.
+
 ## Comparing two models
 
 *File → Compare with…* opens a second model next to the one that is open, and the canvas then

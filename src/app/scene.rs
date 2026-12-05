@@ -1,0 +1,811 @@
+//! The 3D view: every weight, or every group of weights when zoomed out, is a column whose
+//! height is the value that the flat view shows as a colour.
+//!
+//! It draws the same tiles as the flat canvas, a few levels coarser so that a column is a few
+//! pixels wide. The columns are instances of one box, drawn by the GPU into a picture of the
+//! canvas's size with its own depth buffer, which egui then shows like any other image.
+
+use super::Doc;
+use super::canvas::{Canvas, FrameInfo, activation, views_for};
+use eframe::egui_wgpu::{self, wgpu};
+use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
+use llm_microscope::mapping::{Colormap, Display, Mapping, Scope};
+use llm_microscope::pyramid::{Geom, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Vertical field of view.
+const FOV: f32 = 0.6;
+/// Columns are at least this many pixels wide where the camera looks.
+const COLUMN_PX: f64 = 4.0;
+/// The ground drawn reaches this many times further than the flat view would show.
+const REACH: f64 = 1.8;
+/// Tiles turned into columns per frame at most, to keep the view moving.
+const BUILDS_PER_FRAME: u32 = 24;
+/// Tiles drawn per frame at most.
+const MAX_DRAWS: usize = 4096;
+const SAMPLES: u32 = 4;
+const COLOUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
+const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+const BACKGROUND: [f64; 3] = [14.0 / 255.0, 15.0 / 255.0, 17.0 / 255.0];
+
+const SHADER: &str = r#"
+struct Globals {
+    view_proj: mat4x4<f32>,
+    // x: world height of a column of height 1.
+    params: vec4<f32>,
+};
+struct TileInfo {
+    // Corner of the tile relative to the point the camera looks at.
+    origin: vec2<f32>,
+    // Size of one column on the ground.
+    cell: vec2<f32>,
+};
+@group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var<uniform> tile: TileInfo;
+
+struct Out {
+    @builtin(position) position: vec4<f32>,
+    @location(0) colour: vec3<f32>,
+};
+
+@vertex
+fn vs(
+    @location(0) corner: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) cell: vec2<f32>,
+    @location(3) height: f32,
+    @location(4) colour: vec4<f32>,
+) -> Out {
+    let p = vec3<f32>(
+        tile.origin.x + (cell.x + corner.x) * tile.cell.x,
+        corner.y * height * globals.params.x,
+        tile.origin.y + (cell.y + corner.z) * tile.cell.y,
+    );
+    // Tops are lit fully, the two pairs of sides less, so that columns read as solid.
+    // They also darken towards the ground, which separates neighbours of one colour.
+    let from_ground = select(corner.y, 1.0 - corner.y, height < 0.0);
+    let side = (0.76 * abs(normal.x) + 0.58 * abs(normal.z)) * (0.5 + 0.5 * from_ground);
+    let shade = abs(normal.y) + side;
+    var out: Out;
+    out.position = globals.view_proj * vec4<f32>(p, 1.0);
+    out.colour = pow(colour.rgb * shade, vec3<f32>(2.2));
+    return out;
+}
+
+@fragment
+fn fs(in: Out) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.colour, 1.0);
+}
+"#;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Instance {
+    cell: [f32; 2],
+    height: f32,
+    colour: [u8; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct Globals {
+    view_proj: [f32; 16],
+    params: [f32; 4],
+}
+
+/// One box from (0, 0, 0) to (1, 1, 1): position and normal of the four corners of each face.
+fn box_mesh() -> (Vec<[f32; 6]>, Vec<u16>) {
+    let faces: [([f32; 3], [[f32; 3]; 4]); 6] = [
+        ([0.0, 1.0, 0.0], [[0.0, 1.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+        ([0.0, -1.0, 0.0], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 0.0, 1.0], [0.0, 0.0, 1.0]]),
+        ([1.0, 0.0, 0.0], [[1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [1.0, 1.0, 1.0], [1.0, 0.0, 1.0]]),
+        ([-1.0, 0.0, 0.0], [[0.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 1.0, 1.0], [0.0, 0.0, 1.0]]),
+        ([0.0, 0.0, 1.0], [[0.0, 0.0, 1.0], [1.0, 0.0, 1.0], [1.0, 1.0, 1.0], [0.0, 1.0, 1.0]]),
+        ([0.0, 0.0, -1.0], [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]]),
+    ];
+    let mut vertices = Vec::new();
+    let mut indices = Vec::new();
+    for (normal, corners) in faces {
+        let base = vertices.len() as u16;
+        for c in corners {
+            vertices.push([c[0], c[1], c[2], normal[0], normal[1], normal[2]]);
+        }
+        indices.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+    }
+    (vertices, indices)
+}
+
+type Mat4 = [f32; 16];
+
+fn mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0; 16];
+    for c in 0..4 {
+        for r in 0..4 {
+            out[c * 4 + r] = (0..4).map(|k| a[k * 4 + r] * b[c * 4 + k]).sum();
+        }
+    }
+    out
+}
+
+fn cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
+}
+
+fn dot(a: [f32; 3], b: [f32; 3]) -> f32 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+fn normalised(a: [f32; 3]) -> [f32; 3] {
+    let l = dot(a, a).sqrt().max(1e-12);
+    [a[0] / l, a[1] / l, a[2] / l]
+}
+
+/// Where the camera stands and how it is turned. Everything is relative to the point on the
+/// ground it looks at, which is the centre of the flat view.
+#[derive(Clone, Copy)]
+struct Eye {
+    position: [f32; 3],
+    right: [f32; 3],
+    up: [f32; 3],
+    forward: [f32; 3],
+}
+
+impl Eye {
+    fn new(yaw: f32, pitch: f32, distance: f32) -> Self {
+        let position = [distance * yaw.sin() * pitch.cos(), distance * pitch.sin(), distance * yaw.cos() * pitch.cos()];
+        let forward = normalised([-position[0], -position[1], -position[2]]);
+        let right = normalised(cross(forward, [0.0, 1.0, 0.0]));
+        let up = cross(right, forward);
+        Self { position, right, up, forward }
+    }
+
+    /// View and perspective projection in one matrix, column-major, with depth 0 to 1.
+    fn view_proj(&self, aspect: f32, near: f32, far: f32) -> Mat4 {
+        let (r, u, f, e) = (self.right, self.up, self.forward, self.position);
+        let view: Mat4 = [
+            r[0],
+            u[0],
+            -f[0],
+            0.0, //
+            r[1],
+            u[1],
+            -f[1],
+            0.0, //
+            r[2],
+            u[2],
+            -f[2],
+            0.0, //
+            -dot(r, e),
+            -dot(u, e),
+            dot(f, e),
+            1.0,
+        ];
+        let t = 1.0 / (FOV / 2.0).tan();
+        let proj: Mat4 = [
+            t / aspect,
+            0.0,
+            0.0,
+            0.0, //
+            0.0,
+            t,
+            0.0,
+            0.0, //
+            0.0,
+            0.0,
+            far / (near - far),
+            -1.0, //
+            0.0,
+            0.0,
+            near * far / (near - far),
+            0.0,
+        ];
+        mul(&proj, &view)
+    }
+
+    /// The point of the ground under a screen position given as −1 … 1 across and up the
+    /// view, relative to the point looked at. `None` above the horizon.
+    fn ground(&self, x: f32, y: f32, aspect: f32) -> Option<(f32, f32)> {
+        let t = (FOV / 2.0).tan();
+        let d: Vec<f32> =
+            (0..3).map(|i| self.forward[i] + self.right[i] * x * t * aspect + self.up[i] * y * t).collect();
+        if d[1] >= -1e-6 {
+            return None;
+        }
+        let s = -self.position[1] / d[1];
+        Some((self.position[0] + d[0] * s, self.position[2] + d[2] * s))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Key {
+    tensor: u32,
+    band: u16,
+    display: Display,
+    level: u8,
+    tx: u32,
+    ty: u32,
+}
+
+/// Identity of everything a tile's columns were made from; a change means making them again.
+#[derive(Clone, Copy, PartialEq)]
+struct Signature {
+    tiles: [usize; 3],
+    stats: usize,
+    mapping_gen: u64,
+}
+
+struct Columns {
+    /// `None` when the tile has no columns in this band.
+    buffer: Option<wgpu::Buffer>,
+    count: u32,
+    signature: Signature,
+    preview: bool,
+    last_used: u64,
+}
+
+struct Targets {
+    size: [u32; 2],
+    multisampled: wgpu::TextureView,
+    resolved: wgpu::TextureView,
+    depth: wgpu::TextureView,
+}
+
+struct Gpu {
+    pipeline: wgpu::RenderPipeline,
+    bind_group: wgpu::BindGroup,
+    globals: wgpu::Buffer,
+    tiles: wgpu::Buffer,
+    /// Bytes from one tile's entry in `tiles` to the next.
+    tile_stride: u32,
+    vertices: wgpu::Buffer,
+    indices: wgpu::Buffer,
+    index_count: u32,
+    targets: Option<Targets>,
+    texture: Option<egui::TextureId>,
+}
+
+/// State of the 3D view.
+pub struct Scene {
+    /// Turn around the vertical axis and height of the camera above the ground, in radians.
+    yaw: f32,
+    pitch: f32,
+    gpu: Option<Gpu>,
+    columns: HashMap<Key, Columns>,
+    frame: u64,
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self { yaw: 0.5, pitch: 0.75, gpu: None, columns: HashMap::new(), frame: 0 }
+    }
+}
+
+impl Gpu {
+    fn new(device: &wgpu::Device) -> Self {
+        use wgpu::util::DeviceExt;
+        let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("columns"),
+            source: wgpu::ShaderSource::Wgsl(SHADER.into()),
+        });
+        let tile_stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let uniform = |dynamic: bool, size: u64| wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: dynamic,
+            min_binding_size: std::num::NonZeroU64::new(size),
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("columns"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: uniform(false, size_of::<Globals>() as u64),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::VERTEX,
+                    ty: uniform(true, 16),
+                    count: None,
+                },
+            ],
+        });
+        let globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("columns globals"),
+            size: size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let tiles = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("columns tiles"),
+            size: tile_stride as u64 * MAX_DRAWS as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("columns"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: globals.as_entire_binding() },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &tiles,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(16),
+                    }),
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("columns"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("columns"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &module,
+                entry_point: Some("vs"),
+                buffers: &[
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: 24,
+                        step_mode: wgpu::VertexStepMode::Vertex,
+                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                    }),
+                    Some(wgpu::VertexBufferLayout {
+                        array_stride: size_of::<Instance>() as u64,
+                        step_mode: wgpu::VertexStepMode::Instance,
+                        attributes: &wgpu::vertex_attr_array![2 => Float32x2, 3 => Float32, 4 => Unorm8x4],
+                    }),
+                ],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            },
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: DEPTH_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState::default(),
+            }),
+            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+            fragment: Some(wgpu::FragmentState {
+                module: &module,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: COLOUR_FORMAT,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+            }),
+            multiview_mask: None,
+            cache: None,
+        });
+        let (vertices, indices) = box_mesh();
+        let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("column box"),
+            contents: bytemuck::cast_slice(&vertices),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("column box indices"),
+            contents: bytemuck::cast_slice(&indices),
+            usage: wgpu::BufferUsages::INDEX,
+        });
+        Self {
+            pipeline,
+            bind_group,
+            globals,
+            tiles,
+            tile_stride,
+            vertices: vertex_buffer,
+            indices: index_buffer,
+            index_count: indices.len() as u32,
+            targets: None,
+            texture: None,
+        }
+    }
+
+    /// Makes the pictures drawn into match the canvas, and tells egui about the result.
+    fn resize(&mut self, state: &egui_wgpu::RenderState, size: [u32; 2]) -> egui::TextureId {
+        if let (Some(t), Some(id)) = (&self.targets, self.texture)
+            && t.size == size
+        {
+            return id;
+        }
+        let texture = |label, format, samples, usage| {
+            state
+                .device
+                .create_texture(&wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: samples,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage,
+                    view_formats: &[],
+                })
+                .create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let attachment = wgpu::TextureUsages::RENDER_ATTACHMENT;
+        let targets = Targets {
+            size,
+            multisampled: texture("columns multisampled", COLOUR_FORMAT, SAMPLES, attachment),
+            resolved: texture("columns", COLOUR_FORMAT, 1, attachment | wgpu::TextureUsages::TEXTURE_BINDING),
+            depth: texture("columns depth", DEPTH_FORMAT, SAMPLES, attachment),
+        };
+        let mut renderer = state.renderer.write();
+        let id = match self.texture {
+            Some(id) => {
+                renderer.update_egui_texture_from_wgpu_texture(
+                    &state.device,
+                    &targets.resolved,
+                    wgpu::FilterMode::Linear,
+                    id,
+                );
+                id
+            }
+            None => renderer.register_native_texture(&state.device, &targets.resolved, wgpu::FilterMode::Linear),
+        };
+        self.targets = Some(targets);
+        self.texture = Some(id);
+        id
+    }
+}
+
+/// The columns of one tile: where each stands in the tile, its height and its colour.
+/// Only rows `rows` of the tile's own texel rows belong to the band being drawn.
+fn instances(mapping: &Mapping, stats: &TensorStats, tiles: &[Arc<Tile>], rows: std::ops::Range<u32>) -> Vec<Instance> {
+    let first = &tiles[0];
+    let norm = mapping.norm(stats, first.level, first.preview);
+    let colours = if tiles.len() == 3 {
+        mapping.render_rgb(norm, [&tiles[0], &tiles[1], &tiles[2]])
+    } else {
+        mapping.render(norm, first)
+    };
+    let mut heights = mapping.heights(norm, first);
+    if tiles.len() == 3 && tiles[1..].iter().all(|t| (t.w, t.h) == (first.w, first.h)) {
+        for other in &tiles[1..] {
+            for (h, o) in heights.iter_mut().zip(mapping.heights(norm, other)) {
+                *h += o;
+            }
+        }
+        heights.iter_mut().for_each(|h| *h /= 3.0);
+    }
+    let mut out = Vec::with_capacity((first.w * (rows.end - rows.start)) as usize);
+    for y in rows {
+        for x in 0..first.w {
+            let i = (y * first.w + x) as usize;
+            let c = &colours[i * 4..i * 4 + 4];
+            if c[3] == 0 {
+                continue;
+            }
+            out.push(Instance { cell: [x as f32, y as f32], height: heights[i], colour: [c[0], c[1], c[2], 255] });
+        }
+    }
+    out
+}
+
+impl Scene {
+    pub fn clear(&mut self) {
+        self.columns.clear();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        state: Option<&egui_wgpu::RenderState>,
+        canvas: &mut Canvas,
+        doc: &Doc,
+        mapping: &Mapping,
+        mapping_gen: u64,
+        height: f32,
+        selected: &mut Option<u32>,
+    ) {
+        self.frame += 1;
+        let rect = ui.available_rect_before_wrap();
+        canvas.rect = rect;
+        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        let Some(state) = state else {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "The 3D view needs the wgpu renderer",
+                FontId::proportional(14.0),
+                Color32::from_gray(180),
+            );
+            return;
+        };
+        let (vw, vh) = (rect.width() as f64, rect.height() as f64);
+        if vw < 2.0 || vh < 2.0 {
+            return;
+        }
+        canvas.apply_fit(doc, vw, vh);
+
+        // ---- input -------------------------------------------------------------------------
+        let (shift, scroll, pinch) = ui.input(|i| (i.modifiers.shift, i.smooth_scroll_delta(), i.zoom_delta()));
+        let pan = response.dragged_by(egui::PointerButton::Secondary)
+            || response.dragged_by(egui::PointerButton::Middle)
+            || (shift && response.dragged_by(egui::PointerButton::Primary));
+        let d = response.drag_delta();
+        if pan {
+            // Along the ground: sideways as on screen, and towards or away from the camera.
+            let (sin, cos) = (self.yaw.sin() as f64, self.yaw.cos() as f64);
+            let (dx, dy) = (d.x as f64 / canvas.camera.zoom, d.y as f64 / canvas.camera.zoom);
+            let depth = dy / (self.pitch.sin() as f64).max(0.35);
+            canvas.camera.cx -= cos * dx + sin * depth;
+            canvas.camera.cy -= -sin * dx + cos * depth;
+        } else if response.dragged_by(egui::PointerButton::Primary) {
+            self.yaw -= d.x * 0.007;
+            self.pitch = (self.pitch + d.y * 0.007).clamp(0.08, 1.55);
+        }
+        if response.hovered() {
+            let factor = pinch as f64 * (scroll.y as f64 * 0.0045).exp();
+            if factor != 1.0 {
+                let min = canvas.min_zoom(doc);
+                canvas.camera.zoom_at(0.0, 0.0, factor, min);
+            }
+        }
+
+        let zoom = canvas.camera.zoom;
+        let aspect = (vw / vh) as f32;
+        // At this distance the ground at the centre is as large as in the flat view.
+        let distance = (vh / zoom / 2.0) as f32 / (FOV / 2.0).tan();
+        let eye = Eye::new(self.yaw, self.pitch, distance);
+
+        // ---- pointer -----------------------------------------------------------------------
+        canvas.hover = None;
+        if let Some(p) = response.hover_pos() {
+            let x = (p.x - rect.center().x) / (rect.width() / 2.0);
+            let y = (rect.center().y - p.y) / (rect.height() / 2.0);
+            if let Some((gx, gz)) = eye.ground(x, y, aspect) {
+                canvas.hover =
+                    canvas.hover_at(doc, mapping, canvas.camera.cx + gx as f64, canvas.camera.cy + gz as f64);
+            }
+        }
+        if response.clicked() {
+            *selected = canvas.hover.as_ref().map(|h| h.tensor);
+        }
+        if response.double_clicked() {
+            match canvas.hover.as_ref() {
+                Some(h) => canvas.fit_tensor = Some(h.tensor),
+                None => canvas.fit_all = true,
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // ---- tiles -------------------------------------------------------------------------
+        let gpu = self.gpu.get_or_insert_with(|| Gpu::new(&state.device));
+        let ppp = ui.ctx().pixels_per_point();
+        let size = [((rect.width() * ppp).round() as u32).max(1), ((rect.height() * ppp).round() as u32).max(1)];
+        let texture = gpu.resize(state, size);
+
+        let flat = canvas.camera.visible(vw, vh);
+        let reach = llm_microscope::layout::Rect64 {
+            x: canvas.camera.cx - flat.w * REACH / 2.0,
+            y: canvas.camera.cy - flat.h * REACH / 2.0,
+            w: flat.w * REACH,
+            h: flat.h * REACH,
+        };
+        let rgb = mapping.colormap == Colormap::Rgb;
+        let mut wanted: Vec<(f32, TileKey)> = Vec::new();
+        let mut wanted_views: Vec<View> = Vec::new();
+        let mut budget = BUILDS_PER_FRAME;
+        let mut info = FrameInfo::default();
+        // Per tile drawn: where it is and which columns.
+        let mut draws: Vec<([f32; 4], Key)> = Vec::new();
+
+        for group in &doc.layout.groups {
+            if !group.rect.intersects(&reach) {
+                continue;
+            }
+            for &tensor in &group.tensors {
+                let Some(wr) = doc.layout.rects[tensor as usize] else { continue };
+                if !wr.intersects(&reach) {
+                    continue;
+                }
+                let meta = &doc.model.tensors[tensor as usize];
+                if !meta.drawable() {
+                    continue;
+                }
+                if mapping.display == Display::Contribution && activation(doc, tensor).is_none() {
+                    continue;
+                }
+                if mapping.display == Display::Diff
+                    && let Some(Err(_)) = doc.store.reference().map(|r| r.pairs[tensor as usize])
+                {
+                    continue;
+                }
+                let (views, nviews) = views_for(mapping.display, rgb, tensor, doc);
+                let views = &views[..nviews];
+                let geom = Geom::new(meta, views[0].mode);
+                if geom.is_empty() {
+                    continue;
+                }
+                let stats: Option<Arc<TensorStats>> = match mapping.scope {
+                    Scope::Tensor => doc.store.stats(tensor, views[0].mode),
+                    Scope::Model => doc.pooled_stats(views[0].mode),
+                };
+                // The level whose columns are COLUMN_PX to twice that wide at the centre.
+                let level =
+                    ((COLUMN_PX / zoom / geom.stride as f64).log2().ceil().max(0.0) as u8).min(geom.max_level());
+                if level >= STORED_LEVEL {
+                    wanted_views.extend_from_slice(views);
+                }
+                let texel_w = (geom.stride << level) as f64;
+                let texel_h = (1u64 << level) as f64;
+                let tile_w = texel_w * TILE as f64;
+                let tile_h = texel_h * TILE as f64;
+                let (nx, ny) = geom.tiles(level);
+                for (band_index, band) in doc.layout.bands[tensor as usize].iter().enumerate() {
+                    let wr = band.rect;
+                    if !wr.intersects(&reach) {
+                        continue;
+                    }
+                    let origin_y = wr.y - band.row0 as f64;
+                    let top = reach.y.max(wr.y) - origin_y;
+                    let bottom = reach.bottom().min(wr.bottom()) - origin_y;
+                    let tx0 = (((reach.x - wr.x) / tile_w).floor().max(0.0) as u32).min(nx.saturating_sub(1));
+                    let ty0 = ((top / tile_h).floor().max(0.0) as u32).min(ny.saturating_sub(1));
+                    let tx1 = (((reach.right() - wr.x) / tile_w).ceil().max(1.0) as u32).min(nx);
+                    let ty1 = ((bottom / tile_h).ceil().max(1.0) as u32).min(ny);
+                    for ty in ty0..ty1 {
+                        for tx in tx0..tx1 {
+                            let Some((_, h)) = geom.tile_size(level, tx, ty) else { continue };
+                            // Texel rows of this tile that lie in the band.
+                            let first_row = ty as u64 * TILE as u64;
+                            let lo = (band.row0 >> level).saturating_sub(first_row).min(h as u64) as u32;
+                            let hi = ((band.row0 + band.rows).div_ceil(1 << level))
+                                .saturating_sub(first_row)
+                                .min(h as u64) as u32;
+                            if lo >= hi {
+                                continue;
+                            }
+                            let key = Key { tensor, band: band_index as u16, display: mapping.display, level, tx, ty };
+                            let keys = views.iter().map(|&view| TileKey { view, level, tx, ty });
+                            let tiles: Vec<Arc<Tile>> = keys.clone().filter_map(|k| doc.store.get(k)).collect();
+                            let complete = tiles.len() == views.len();
+                            if !complete && !keys.clone().any(|k| doc.store.failed(k)) {
+                                info.missing_tiles += 1;
+                                let dx = (wr.x + (tx as f64 + 0.5) * tile_w - canvas.camera.cx) * zoom;
+                                let dy = (origin_y + (ty as f64 + 0.5) * tile_h - canvas.camera.cy) * zoom;
+                                wanted.extend(keys.map(|k| ((dx * dx + dy * dy).sqrt() as f32, k)));
+                            }
+                            if let (true, Some(stats)) = (complete, &stats) {
+                                let ptr = |i: usize| tiles.get(i).map_or(0, |t| Arc::as_ptr(t) as usize);
+                                let signature = Signature {
+                                    tiles: [ptr(0), ptr(1), ptr(2)],
+                                    stats: Arc::as_ptr(stats) as usize,
+                                    mapping_gen,
+                                };
+                                let current = self.columns.get(&key).is_some_and(|c| c.signature == signature);
+                                if !current && budget > 0 {
+                                    budget -= 1;
+                                    use wgpu::util::DeviceExt;
+                                    let data = instances(mapping, stats, &tiles, lo..hi);
+                                    let buffer = (!data.is_empty()).then(|| {
+                                        state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                                            label: Some("columns of a tile"),
+                                            contents: bytemuck::cast_slice(&data),
+                                            usage: wgpu::BufferUsages::VERTEX,
+                                        })
+                                    });
+                                    self.columns.insert(
+                                        key,
+                                        Columns {
+                                            buffer,
+                                            count: data.len() as u32,
+                                            signature,
+                                            preview: tiles[0].preview,
+                                            last_used: self.frame,
+                                        },
+                                    );
+                                } else if !current {
+                                    info.pending_uploads = true;
+                                }
+                            } else if complete {
+                                // The colour scale of a new token is not known yet.
+                                info.waiting_scale += 1;
+                            }
+                            // Draw what there is, even if it is from before the last change.
+                            if let Some(c) = self.columns.get_mut(&key) {
+                                c.last_used = self.frame;
+                                if c.buffer.is_some() && draws.len() < MAX_DRAWS {
+                                    info.drawn_tiles += 1;
+                                    info.preview_tiles += c.preview as usize;
+                                    let ox = wr.x + tx as f64 * tile_w - canvas.camera.cx;
+                                    let oz = origin_y + ty as f64 * tile_h - canvas.camera.cy;
+                                    draws.push(([ox as f32, oz as f32, texel_w as f32, texel_h as f32], key));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        doc.store.set_wanted(wanted.into_iter().map(|(_, k)| k).collect(), wanted_views);
+        if info.pending_uploads {
+            ui.ctx().request_repaint();
+        }
+        canvas.info = info;
+        let frame = self.frame;
+        if self.columns.len() > 600 {
+            self.columns.retain(|_, c| frame - c.last_used < 120);
+        }
+
+        // ---- drawing -----------------------------------------------------------------------
+        // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
+        let column = (vh / zoom) as f32 * 0.09 * height;
+        let reach_far = distance * (1.0 + REACH as f32 * 3.0);
+        let globals =
+            Globals { view_proj: eye.view_proj(aspect, distance * 0.02, reach_far), params: [column, 0.0, 0.0, 0.0] };
+        state.queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&globals));
+        let stride = gpu.tile_stride as usize;
+        let mut tile_data = vec![0u8; draws.len() * stride];
+        for (i, (place, _)) in draws.iter().enumerate() {
+            tile_data[i * stride..i * stride + 16].copy_from_slice(bytemuck::bytes_of(place));
+        }
+        if !tile_data.is_empty() {
+            state.queue.write_buffer(&gpu.tiles, 0, &tile_data);
+        }
+        let targets = gpu.targets.as_ref().expect("made by resize");
+        let mut encoder =
+            state.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("columns") });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("columns"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &targets.multisampled,
+                    resolve_target: Some(&targets.resolved),
+                    ops: wgpu::Operations {
+                        // The target is sRGB-encoded, so the clear colour is given as light.
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: BACKGROUND[0].powf(2.2),
+                            g: BACKGROUND[1].powf(2.2),
+                            b: BACKGROUND[2].powf(2.2),
+                            a: 1.0,
+                        }),
+                        store: wgpu::StoreOp::Discard,
+                    },
+                    depth_slice: None,
+                })],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &targets.depth,
+                    depth_ops: Some(wgpu::Operations { load: wgpu::LoadOp::Clear(1.0), store: wgpu::StoreOp::Discard }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(&gpu.pipeline);
+            pass.set_vertex_buffer(0, gpu.vertices.slice(..));
+            pass.set_index_buffer(gpu.indices.slice(..), wgpu::IndexFormat::Uint16);
+            for (i, (_, key)) in draws.iter().enumerate() {
+                let columns = &self.columns[key];
+                let Some(buffer) = &columns.buffer else { continue };
+                pass.set_bind_group(0, &gpu.bind_group, &[(i * stride) as u32]);
+                pass.set_vertex_buffer(1, buffer.slice(..));
+                pass.draw_indexed(0..gpu.index_count, 0, 0..columns.count);
+            }
+        }
+        state.queue.submit([encoder.finish()]);
+
+        painter.image(texture, rect, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        painter.text(
+            rect.left_bottom() + vec2(8.0, -6.0),
+            egui::Align2::LEFT_BOTTOM,
+            "Drag to turn  ·  right-drag or Shift-drag to move  ·  scroll to zoom",
+            FontId::proportional(11.0),
+            Color32::from_gray(140),
+        );
+    }
+}

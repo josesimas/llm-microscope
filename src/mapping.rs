@@ -219,6 +219,27 @@ impl Mapping {
         out
     }
 
+    /// Height of each texel for the 3D view. Values that can be negative give −1 … 1 around
+    /// the centre of the colour scale; magnitudes give 0 … 1 from its low end. Empty and
+    /// non-finite texels are flat.
+    pub fn heights(&self, norm: Norm, tile: &Tile) -> Vec<f32> {
+        let level0 = tile.level == 0;
+        let signed = level0 || self.aggregate.signed();
+        let mut out = Vec::with_capacity((tile.w * tile.h) as usize);
+        for y in 0..tile.h {
+            for x in 0..tile.w {
+                let t = tile.texel(x, y);
+                out.push(if special(&t).is_some() {
+                    0.0
+                } else {
+                    let unit = self.unit(norm, self.value(&t, level0));
+                    if signed { 2.0 * unit - 1.0 } else { unit }
+                });
+            }
+        }
+        out
+    }
+
     /// Colours three channel tiles as one RGB image. The tiles must have equal dimensions.
     pub fn render_rgb(&self, norm: Norm, tiles: [&Tile; 3]) -> Vec<u8> {
         let (w, h) = (tiles[0].w, tiles[0].h);
@@ -492,6 +513,20 @@ mod tests {
         let t = |v: f32| Tile { w: 1, h: 1, level: 0, preview: false, data: TileData::Values(vec![v]) };
         let (r, g, b) = (t(1.0), t(0.0), t(-1.0));
         assert_eq!(m.render_rgb(n, [&r, &g, &b]), vec![255, 128, 0, 255]);
+    }
+
+    #[test]
+    fn heights_follow_the_colour_scale() {
+        let n = Norm { centre: 0.0, scale: 2.0 };
+        // Single weights keep their sign: half the scale up, all of it down, and no further.
+        let weights = Tile { w: 4, h: 1, level: 0, preview: false, data: TileData::Values(vec![1.0, -2.0, 9.0, 0.0]) };
+        assert_eq!(base().heights(n, &weights), vec![0.5, -1.0, 1.0, 0.0]);
+        // A magnitude such as RMS rises from the low end of its scale; empty texels are flat.
+        let mut planes = crate::pyramid::tile::Planes::with_len(2);
+        planes.set(0, Texel { mean: 0.0, min: -3.0, max: 3.0, mean_sq: 9.0, n: 4, flags: 0 });
+        let coarse = Tile { w: 2, h: 1, level: 3, preview: false, data: TileData::Stats(planes) };
+        let rms = Mapping { aggregate: Aggregate::Rms, ..base() };
+        assert_eq!(rms.heights(Norm { centre: 2.0, scale: 2.0 }, &coarse), vec![0.75, 0.0]);
     }
 
     #[test]

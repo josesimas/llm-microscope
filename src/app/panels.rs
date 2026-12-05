@@ -115,6 +115,8 @@ impl App {
                 ui.checkbox(&mut self.settings.view.outlines, "Tensor outlines");
                 ui.checkbox(&mut self.settings.view.values, "Weight values at high zoom");
                 ui.checkbox(&mut self.settings.view.minimap, "Minimap");
+                ui.separator();
+                ui.checkbox(&mut self.settings.view.columns, "3D columns");
                 let mut run = !self.settings.hide_run_panel;
                 if ui.checkbox(&mut run, "Run panel").changed() {
                     self.settings.hide_run_panel = !run;
@@ -324,6 +326,21 @@ impl App {
             ui.strong("Display");
             let running = doc.store.activations().is_some();
             mapping_controls(ui, &mut self.settings.mapping, doc.store.reference().is_some(), running);
+            let view = &mut self.settings.view;
+            ui.horizontal(|ui| {
+                ui.label("View");
+                ui.selectable_value(&mut view.columns, false, "Flat");
+                ui.selectable_value(&mut view.columns, true, "3D columns").on_hover_text(
+                    "Each weight is a column as high as its value; zoomed out, as high as what \"Zoomed out\" \
+                     makes of the weights under it. Drag to turn, right-drag or Shift-drag to move, scroll to zoom.",
+                );
+            });
+            if view.columns {
+                ui.horizontal(|ui| {
+                    ui.label("Height");
+                    ui.add(egui::Slider::new(&mut view.column_height, 0.05..=4.0).logarithmic(true));
+                });
+            }
             ui.separator();
 
             let shown = self.selected.or(self.canvas.hover.as_ref().map(|h| h.tensor));

@@ -18,6 +18,7 @@ Usage: llm-microscope [FILE] [options]
   --prompt TEXT        run TEXT through the model and show what the last token used
   --new-tokens N       tokens to generate after the prompt (default 12)
   --token N            with --prompt: select token N instead of the last one
+  --3d                 show the weights as columns in 3D
   --video MP4          with --prompt: save the walk through the tokens as a video, then quit
   --display MODE       values | rgb | codes | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
@@ -47,6 +48,7 @@ fn parse_args() -> Result<app::Options, String> {
                     Some(value("--new-tokens")?.parse().map_err(|_| "--new-tokens needs a number".to_string())?)
             }
             "--token" => o.token = Some(value("--token")?.parse().map_err(|_| "--token needs a number".to_string())?),
+            "--3d" => o.columns = true,
             "--video" => o.video = Some(PathBuf::from(value("--video")?)),
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),

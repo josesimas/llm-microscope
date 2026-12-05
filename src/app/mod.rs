@@ -3,6 +3,7 @@
 mod canvas;
 mod panels;
 mod run;
+mod scene;
 mod video;
 
 use canvas::{Canvas, ViewSettings};
@@ -126,6 +127,8 @@ pub struct Options {
     pub new_tokens: Option<usize>,
     /// With `prompt`: select this token instead of the last one.
     pub token: Option<usize>,
+    /// Start in the 3D view.
+    pub columns: bool,
     /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
     pub video: Option<PathBuf>,
     /// With `screenshot`: wait until every tensor's zoom levels are built.
@@ -142,6 +145,7 @@ struct Shot {
 pub struct App {
     doc: Option<Doc>,
     canvas: Canvas,
+    scene: scene::Scene,
     runner: run::Runner,
     settings: Settings,
     last_mapping: Mapping,
@@ -210,6 +214,7 @@ impl App {
         let mut app = Self {
             doc: None,
             canvas: Canvas::default(),
+            scene: scene::Scene::default(),
             runner: run::Runner::default(),
             last_mapping: settings.mapping,
             settings,
@@ -250,6 +255,9 @@ impl App {
             app.runner.prompt = prompt;
             app.runner.new_tokens = app.options.new_tokens.unwrap_or(app.runner.new_tokens).min(run::MAX_NEW_TOKENS);
             app.runner.start(doc.model.clone(), &cc.egui_ctx);
+        }
+        if app.options.columns {
+            app.settings.view.columns = true;
         }
         if let Some(d) = &app.options.display {
             if d == "rgb" {
@@ -326,6 +334,7 @@ impl App {
         // Drop the old model first so that its worker threads stop.
         self.doc = None;
         self.canvas.clear();
+        self.scene.clear();
         self.selected = None;
         self.notice = None;
         self.runner.reset();
@@ -380,6 +389,7 @@ impl App {
         // Cache files of the open model are in use; close it, clear, and open it again.
         let reopen = self.doc.take().map(|d| (d.path, d.reference_path));
         self.canvas.clear();
+        self.scene.clear();
         if self.cache_root.exists()
             && let Err(e) = std::fs::remove_dir_all(&self.cache_root)
         {
@@ -622,7 +632,7 @@ fn save_png(path: &Path, image: &egui::ColorImage) -> anyhow::Result<()> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
         let dropped: Option<PathBuf> = ctx
@@ -674,6 +684,16 @@ impl eframe::App for App {
             }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
+            Some(doc) if self.settings.view.columns => self.scene.show(
+                ui,
+                frame.wgpu_render_state(),
+                &mut self.canvas,
+                doc,
+                &self.settings.mapping,
+                self.mapping_gen,
+                self.settings.view.column_height,
+                &mut self.selected,
+            ),
             Some(doc) => self.canvas.show(
                 ui,
                 doc,
