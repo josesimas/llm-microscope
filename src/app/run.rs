@@ -9,11 +9,14 @@ use llm_microscope::pyramid::Activations;
 use llm_microscope::source::Model;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Longest prompt accepted, in tokens. Every token keeps a few megabytes of activations.
 const MAX_PROMPT_TOKENS: usize = 256;
 pub const MAX_NEW_TOKENS: usize = 256;
+/// Playback speed in tokens per second.
+pub const DEFAULT_SPEED: f32 = 2.0;
+const SPEEDS: std::ops::RangeInclusive<f32> = 0.1..=20.0;
 
 enum State {
     Loading,
@@ -44,8 +47,19 @@ pub struct Runner {
     engine: Arc<Mutex<Option<Arc<Engine>>>>,
     job: Option<Job>,
     selected: Option<usize>,
-    /// Keep the newest token selected while the model is generating.
+    /// Playing: the selection walks through the tokens, `speed` of them per second, and waits
+    /// at the newest one while the model is still generating.
     follow: bool,
+    /// Tokens per second while playing.
+    pub speed: f32,
+    /// When the selection last moved on by itself.
+    advanced: Instant,
+    /// Fade from one token's picture to the next instead of swapping them.
+    pub crossfade: bool,
+    /// Set when the user asks for a video of the walk through the tokens.
+    pub want_video: bool,
+    /// Bring the selected token into view in the list on the next frame.
+    reveal: bool,
     /// The token whose activations the tile store currently holds.
     applied: Option<usize>,
     epoch: u32,
@@ -64,6 +78,11 @@ impl Default for Runner {
             job: None,
             selected: None,
             follow: true,
+            speed: DEFAULT_SPEED,
+            advanced: Instant::now(),
+            crossfade: true,
+            want_video: false,
+            reveal: false,
             applied: None,
             epoch: 0,
             layer: None,
@@ -185,6 +204,48 @@ impl Runner {
             .expect("cannot start the inference thread");
     }
 
+    /// True while the selection is still walking through the tokens by itself.
+    pub fn playing(&self) -> bool {
+        self.follow && self.job.is_some()
+    }
+
+    /// Seconds each token is shown for while playing.
+    pub fn seconds_per_token(&self) -> f32 {
+        1.0 / self.speed.clamp(*SPEEDS.start(), *SPEEDS.end())
+    }
+
+    /// Seconds a fade takes while playing: most of the time between two tokens. Zero when
+    /// cross-fading is off.
+    pub fn play_fade(&self) -> f32 {
+        if self.crossfade { (self.seconds_per_token() * 0.7).min(1.5) } else { 0.0 }
+    }
+
+    /// How long the canvas should take to fade from one token's picture to the next.
+    pub fn fade(&self) -> Option<Duration> {
+        if !self.crossfade {
+            return None;
+        }
+        // A short fade for single steps.
+        Some(Duration::from_secs_f32(if self.playing() { self.play_fade() } else { 0.3 }))
+    }
+
+    /// Number of tokens that have been through the model.
+    pub fn token_count(&self) -> usize {
+        self.job.as_ref().map_or(0, |j| j.shared.lock().unwrap().steps.len())
+    }
+
+    /// The token whose picture the canvas has been given.
+    pub fn showing(&self) -> Option<usize> {
+        self.applied
+    }
+
+    /// Selects one token and stops playing.
+    pub fn select(&mut self, token: usize) {
+        self.selected = Some(token);
+        self.follow = false;
+        self.reveal = true;
+    }
+
     /// Moves the selection by `delta` tokens.
     pub fn step_selection(&mut self, delta: i64) {
         let Some(job) = &self.job else { return };
@@ -199,15 +260,35 @@ impl Runner {
 
     /// Hands the activations of the selected token to the tile store when the selection has
     /// changed, and switches the display to contributions the first time.
-    pub fn apply(&mut self, doc: &Doc, mapping: &mut Mapping) {
+    pub fn apply(&mut self, doc: &Doc, mapping: &mut Mapping, ctx: &egui::Context) {
         let Some(job) = &self.job else { return };
         let step = {
             let s = job.shared.lock().unwrap();
-            if s.steps.is_empty() {
+            let n = s.steps.len();
+            if n == 0 {
                 return;
             }
-            if self.follow || self.selected.is_none_or(|i| i >= s.steps.len()) {
-                self.selected = Some(s.steps.len() - 1);
+            if self.selected.is_some_and(|i| i >= n) {
+                self.selected = None;
+            }
+            if self.follow {
+                let gap = Duration::from_secs_f32(1.0 / self.speed.clamp(*SPEEDS.start(), *SPEEDS.end()));
+                let next = self.selected.map_or(0, |i| i + 1);
+                let waited = self.advanced.elapsed();
+                if next >= n {
+                    // At the newest token: wait for the model, or stop when it has finished.
+                    if matches!(s.state, State::Done | State::Failed(_)) {
+                        self.follow = false;
+                    }
+                } else if self.selected.is_none() || waited >= gap {
+                    self.selected = Some(next);
+                    self.advanced = Instant::now();
+                    ctx.request_repaint_after(gap);
+                } else {
+                    ctx.request_repaint_after(gap - waited);
+                }
+            } else if self.selected.is_none() {
+                self.selected = Some(n - 1);
             }
             if self.applied == self.selected {
                 return;
@@ -341,6 +422,42 @@ impl Runner {
                 }
                 ui.weak(text);
                 ui.weak("  ·  click a token, or step with [ and ]");
+                ui.separator();
+                if self.follow {
+                    if ui.button(" Pause ").clicked() {
+                        self.follow = false;
+                    }
+                } else if ui
+                    .button("  Play  ")
+                    .on_hover_text("Walk through the tokens one after the other. Starts again at the end.")
+                    .clicked()
+                {
+                    if self.selected.is_some_and(|i| i + 1 >= s.steps.len()) {
+                        self.selected = None;
+                    }
+                    self.follow = true;
+                    self.advanced = Instant::now();
+                }
+                ui.label("Speed");
+                ui.add(egui::Slider::new(&mut self.speed, SPEEDS).logarithmic(true).custom_formatter(|v, _| {
+                    if v >= 1.0 { format!("{v:.1} tokens/s") } else { format!("{:.1} s per token", 1.0 / v) }
+                }))
+                .on_hover_text("How fast the selection moves from token to token while playing.");
+                ui.checkbox(&mut self.crossfade, "Cross-fade").on_hover_text(
+                    "Fade the canvas from one token's picture to the next instead of swapping them at once.",
+                );
+                let ready = matches!(s.state, State::Done | State::Failed(_)) && !s.steps.is_empty();
+                if ui
+                    .add_enabled(ready, egui::Button::new("Export video…"))
+                    .on_hover_text(
+                        "Save the walk through the tokens as an MP4 file, at this speed and with this \
+                         cross-fade setting. Shows the window as it is now, without the menu and status bars. \
+                         Needs ffmpeg.",
+                    )
+                    .clicked()
+                {
+                    self.want_video = true;
+                }
             }
         });
         let step = self.selected.and_then(|i| s.steps.get(i)).cloned();
@@ -415,7 +532,7 @@ impl Runner {
                                 if chip.clicked() {
                                     clicked = Some(i);
                                 }
-                                if self.follow && i + 1 == texts.len() {
+                                if (self.follow || self.reveal) && selected {
                                     chip.scroll_to_me(None);
                                 }
                             }
@@ -441,6 +558,7 @@ impl Runner {
                 });
             });
         });
+        self.reveal = false;
         if let Some(i) = clicked {
             self.selected = Some(i);
             self.follow = false;

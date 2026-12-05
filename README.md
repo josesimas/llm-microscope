@@ -93,6 +93,20 @@ prompt and the continuation. Click a token, or step with `[` and `]`, and the ca
 *Contributions*: every weight multiplied by the activation that met it while the model
 processed that token.
 
+After *Run* the selection walks through the tokens by itself, from the first one of the prompt
+to the newest one generated. The *Speed* slider sets the pace, from one token every ten seconds
+to twenty a second; *Pause* stops the walk and *Play* resumes it, or starts it again from the
+first token when it has reached the end. Clicking a token or pressing `[` or `]` also pauses.
+With *Cross-fade* ticked, the canvas fades from one token's picture to the next instead of
+swapping them at once.
+
+*Export video…* saves that walk as an MP4 file, at the speed and with the cross-fade setting
+chosen. The video shows the window as it is (canvas, side panels and run panel, without the menu
+and status bars), so set the zoom and the window size first and leave them alone while it
+records; Esc cancels. Every token is recorded once its picture is complete, so the video is
+smooth however long the tiles take to load. This needs [ffmpeg](https://ffmpeg.org) on the
+`PATH`. From the command line: `llm-microscope model.gguf --prompt "…" --video tokens.mp4`.
+
 Weights themselves never change while a model runs; what changes is what flows through them. A
 matrix `W` turns an input vector `x` into `W·x`, and cell `W[i][j]` adds `W[i][j] · x[j]` to
 output `i`. That product is what is drawn, so strong columns are the input features that were

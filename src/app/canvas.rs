@@ -12,6 +12,7 @@ use llm_microscope::pyramid::{Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// Canvas options that are saved between sessions.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -51,6 +52,47 @@ struct TexEntry {
     signature: Signature,
     preview: bool,
     last_used: u64,
+    /// The texture this one replaced and when, while the new one fades in over it.
+    under: Option<(TextureHandle, Instant)>,
+}
+
+/// A tile texture ready to paint.
+struct Shown {
+    id: TextureId,
+    preview: bool,
+    /// The previous texture and how far the new one has faded in over it, 0 to 1.
+    under: Option<(TextureId, f32)>,
+}
+
+impl TexEntry {
+    fn shown(&mut self, frame: u64, fade: Option<Duration>, ctx: &egui::Context) -> Shown {
+        self.last_used = frame;
+        let under = match (&self.under, fade) {
+            (Some((old, since)), Some(fade)) if since.elapsed() < fade => {
+                ctx.request_repaint();
+                Some((old.id(), since.elapsed().as_secs_f32() / fade.as_secs_f32()))
+            }
+            _ => None,
+        };
+        if under.is_none() {
+            self.under = None;
+        }
+        Shown { id: self.handle.id(), preview: self.preview, under }
+    }
+}
+
+fn paint_tile(painter: &egui::Painter, screen: Rect, uv: Rect, shown: &Shown) {
+    match shown.under {
+        Some((old, t)) => {
+            painter.image(old, screen, uv, Color32::WHITE);
+            // Smoothstep, so that the change neither starts nor ends abruptly.
+            let t = t * t * (3.0 - 2.0 * t);
+            painter.image(shown.id, screen, uv, Color32::from_white_alpha((t * 255.0) as u8));
+        }
+        None => {
+            painter.image(shown.id, screen, uv, Color32::WHITE);
+        }
+    }
 }
 
 /// What is under the pointer.
@@ -73,6 +115,8 @@ pub struct Hover {
 #[derive(Clone, Copy, Default)]
 pub struct FrameInfo {
     pub missing_tiles: usize,
+    /// Tiles still showing an earlier token because the new one's colour scale is not known.
+    pub waiting_scale: usize,
     pub preview_tiles: usize,
     pub drawn_tiles: usize,
     pub pending_uploads: bool,
@@ -88,6 +132,9 @@ pub struct Canvas {
     pub fit_all: bool,
     /// Set to fit one tensor on the next frame.
     pub fit_tensor: Option<u32>,
+    /// How long a contribution tile takes to fade into the one for the next token. `None`
+    /// swaps them at once.
+    pub fade: Option<Duration>,
     textures: HashMap<TexKey, TexEntry>,
     frame: u64,
 }
@@ -111,6 +158,7 @@ impl Default for Canvas {
             rect: Rect::NOTHING,
             fit_all: true,
             fit_tensor: None,
+            fade: None,
             textures: HashMap::new(),
             frame: 0,
         }
@@ -359,7 +407,7 @@ impl Canvas {
                             let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                             let mut drawn = false;
                             if let Some(stats) = &stats
-                                && let Some((id, preview)) = self.texture(
+                                && let Some(shown) = self.texture(
                                     &ctx,
                                     doc,
                                     mapping,
@@ -372,10 +420,21 @@ impl Canvas {
                                     &mut budget,
                                 )
                             {
-                                painter.image(id, screen, full_uv, Color32::WHITE);
+                                paint_tile(&painter, screen, full_uv, &shown);
                                 info.drawn_tiles += 1;
-                                info.preview_tiles += preview as usize;
+                                info.preview_tiles += shown.preview as usize;
                                 drawn = true;
+                            }
+                            // Between two tokens the colour scale of the new one is not known
+                            // yet; keep the old picture instead of going blank.
+                            if stats.is_none() {
+                                info.waiting_scale += 1;
+                                let key = TexKey { tensor, display: mapping.display, level, tx, ty };
+                                let (frame, fade) = (self.frame, self.fade);
+                                if let Some(e) = self.textures.get_mut(&key) {
+                                    paint_tile(&painter, screen, full_uv, &e.shown(frame, fade, &ctx));
+                                    drawn = true;
+                                }
                             }
                             let have_all =
                                 views.iter().all(|&view| doc.store.get(TileKey { view, level, tx, ty }).is_some());
@@ -399,7 +458,7 @@ impl Canvas {
                                     let l = level + up;
                                     let (ax, ay) = (tx >> up, ty >> up);
                                     let Some((aw, ah)) = geom.tile_size(l, ax, ay) else { break };
-                                    let Some((id, _)) = self.texture(
+                                    let Some(shown) = self.texture(
                                         &ctx,
                                         doc,
                                         mapping,
@@ -420,7 +479,7 @@ impl Canvas {
                                     let u1 = u0 + w as f32 / scale / aw as f32;
                                     let v1 = v0 + h as f32 / scale / ah as f32;
                                     let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1.min(1.0), v1.min(1.0)));
-                                    painter.image(id, screen, uv, Color32::WHITE);
+                                    paint_tile(&painter, screen, uv, &shown);
                                     break;
                                 }
                             }
@@ -515,7 +574,9 @@ impl Canvas {
         tx: u32,
         ty: u32,
         budget: &mut u32,
-    ) -> Option<(TextureId, bool)> {
+    ) -> Option<Shown> {
+        // Only the walk from token to token is faded; other changes should show at once.
+        let fade = self.fade.filter(|_| mapping.display == Display::Contribution);
         let key = TexKey { tensor: views[0].tensor, display: mapping.display, level, tx, ty };
         let frame = self.frame;
         let mut tiles: [Option<Arc<Tile>>; 3] = [None, None, None];
@@ -523,12 +584,8 @@ impl Canvas {
             *slot = doc.store.get(TileKey { view, level, tx, ty });
         }
         let complete = tiles[..views.len()].iter().all(Option::is_some);
-        let stale = |textures: &mut HashMap<TexKey, TexEntry>| {
-            textures.get_mut(&key).map(|e| {
-                e.last_used = frame;
-                (e.handle.id(), e.preview)
-            })
-        };
+        let stale =
+            |textures: &mut HashMap<TexKey, TexEntry>| textures.get_mut(&key).map(|e| e.shown(frame, fade, ctx));
         if !complete {
             return stale(&mut self.textures);
         }
@@ -541,8 +598,7 @@ impl Canvas {
         if let Some(e) = self.textures.get_mut(&key)
             && e.signature == signature
         {
-            e.last_used = frame;
-            return Some((e.handle.id(), e.preview));
+            return Some(e.shown(frame, fade, ctx));
         }
         if *budget == 0 {
             return stale(&mut self.textures);
@@ -563,22 +619,25 @@ impl Canvas {
             ..Default::default()
         };
         let preview = first.preview;
-        let id = match self.textures.get_mut(&key) {
+        match self.textures.get_mut(&key) {
             Some(e) => {
-                e.handle.set(image, options);
+                // A new token's tile fades in over the old one; anything else replaces it.
+                if fade.is_some() && e.signature.mapping_gen == mapping_gen {
+                    let old = std::mem::replace(&mut e.handle, ctx.load_texture("tile", image, options));
+                    e.under = Some((old, Instant::now()));
+                } else {
+                    e.handle.set(image, options);
+                    e.under = None;
+                }
                 e.signature = signature;
                 e.preview = preview;
-                e.last_used = frame;
-                e.handle.id()
             }
             None => {
                 let handle = ctx.load_texture("tile", image, options);
-                let id = handle.id();
-                self.textures.insert(key, TexEntry { handle, signature, preview, last_used: frame });
-                id
+                self.textures.insert(key, TexEntry { handle, signature, preview, last_used: frame, under: None });
             }
-        };
-        Some((id, preview))
+        }
+        self.textures.get_mut(&key).map(|e| e.shown(frame, fade, ctx))
     }
 
     /// Writes each weight's value in its cell. Only called at high zoom.

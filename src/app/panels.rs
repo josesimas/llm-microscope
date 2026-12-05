@@ -187,6 +187,18 @@ impl App {
                     ui.weak(msg);
                     ui.separator();
                 }
+                if let Some(v) = &mut self.video {
+                    if v.encoding() {
+                        ui.spinner();
+                        ui.label("Writing the video…");
+                    } else {
+                        if ui.small_button("Cancel").on_hover_text("Or press Esc").clicked() {
+                            v.cancel();
+                        }
+                        ui.label(format!("Recording video: token {} of {}", (v.token + 1).min(v.total), v.total));
+                    }
+                    ui.separator();
+                }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match &self.canvas.hover {
                     Some(h) => {
                         let meta = &doc.model.tensors[h.tensor as usize];

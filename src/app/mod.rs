@@ -3,6 +3,7 @@
 mod canvas;
 mod panels;
 mod run;
+mod video;
 
 use canvas::{Canvas, ViewSettings};
 use llm_microscope::layout::{self, Layout};
@@ -96,6 +97,9 @@ struct Settings {
     view: ViewSettings,
     recent: Vec<String>,
     hide_run_panel: bool,
+    /// Playback speed of the run panel, in tokens per second.
+    run_speed: Option<f32>,
+    run_crossfade: Option<bool>,
     background_build: Option<bool>,
 }
 
@@ -121,6 +125,8 @@ pub struct Options {
     pub new_tokens: Option<usize>,
     /// With `prompt`: select this token instead of the last one.
     pub token: Option<usize>,
+    /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
+    pub video: Option<PathBuf>,
     /// With `screenshot`: wait until every tensor's zoom levels are built.
     pub wait_build: bool,
 }
@@ -150,6 +156,12 @@ pub struct App {
     shot: Option<Shot>,
     export_requested: bool,
     export_result: Arc<Mutex<Option<String>>>,
+    /// The video being recorded.
+    video: Option<video::Recording>,
+    /// The part of the window a video shows: everything between the menu and the status bar.
+    video_area: egui::Rect,
+    /// Close the window when the video is finished (`--video`).
+    quit_after_video: bool,
 }
 
 const SETTINGS_KEY: &str = "settings";
@@ -210,7 +222,16 @@ impl App {
             shot,
             export_requested: false,
             export_result: Arc::new(Mutex::new(None)),
+            video: None,
+            video_area: egui::Rect::NOTHING,
+            quit_after_video: false,
         };
+        if let Some(speed) = app.settings.run_speed.filter(|s| s.is_finite() && *s > 0.0) {
+            app.runner.speed = speed;
+        }
+        // A scripted screenshot must not catch a fade half way.
+        app.runner.crossfade = app.shot.is_none() && app.settings.run_crossfade.unwrap_or(true);
+        app.quit_after_video = app.options.video.is_some();
         if app.options.sample_diff {
             app.open_sample_comparison(&cc.egui_ctx);
         } else if app.options.sample {
@@ -264,6 +285,8 @@ impl App {
         self.runner.prompt = runner.prompt;
         self.runner.new_tokens = runner.new_tokens;
         self.runner.chat = runner.chat;
+        self.runner.speed = runner.speed;
+        self.runner.crossfade = runner.crossfade;
         if self.doc.is_some() && settled {
             self.canvas.camera = camera;
             self.canvas.fit_all = false;
@@ -452,6 +475,10 @@ impl App {
             self.runner.step_selection(t as i64);
             return;
         }
+        if self.runner.playing() {
+            self.runner.step_selection(i64::MAX / 2);
+            return;
+        }
         let p = doc.store.progress();
         let info = self.canvas.info;
         let built = !self.options.wait_build || p.built >= p.total;
@@ -473,6 +500,87 @@ impl App {
                 }
                 done.store(true, Ordering::Relaxed);
             });
+        }
+    }
+
+    /// Starts recording the walk through the tokens. Asks for the file unless one is given.
+    fn start_video(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        let total = self.runner.token_count();
+        if self.video.is_some() || total == 0 {
+            return;
+        }
+        if !video::available() {
+            *self.export_result.lock().unwrap() =
+                Some("Exporting a video needs ffmpeg: install it and make sure it is on the PATH".into());
+            return;
+        }
+        let Some(path) = path.or_else(|| {
+            rfd::FileDialog::new().add_filter("MP4 video", &["mp4"]).set_file_name("tokens.mp4").save_file()
+        }) else {
+            return;
+        };
+        *self.export_result.lock().unwrap() = None;
+        let ctx = ctx.clone();
+        self.video = Some(video::Recording::start(
+            path,
+            total,
+            self.runner.seconds_per_token(),
+            self.runner.play_fade(),
+            move || ctx.request_repaint(),
+        ));
+        self.runner.select(0);
+    }
+
+    /// Drives a video recording: shows one token after the other and photographs each.
+    fn record(&mut self, ctx: &egui::Context) {
+        if std::mem::take(&mut self.runner.want_video) {
+            self.start_video(ctx, None);
+        }
+        if self.options.video.is_some() {
+            ctx.request_repaint();
+            let fitted = !self.canvas.fit_all && self.canvas.fit_tensor.is_none();
+            if self.doc.is_none() || self.options.prompt.is_none() {
+                eprintln!("--video needs a model and --prompt");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.options.video = None;
+            } else if fitted && !self.runner.busy() && self.runner.token_count() > 0 {
+                let path = self.options.video.take();
+                self.start_video(ctx, path);
+                if self.video.is_none() {
+                    eprintln!("{}", self.export_result.lock().unwrap().clone().unwrap_or_default());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        let Some(recording) = &mut self.video else { return };
+        ctx.request_repaint();
+        if self.doc.is_none() || self.runner.busy() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            recording.cancel();
+        }
+        let info = self.canvas.info;
+        let settled = self.runner.showing() == Some(recording.token)
+            && info.missing_tiles == 0
+            && info.waiting_scale == 0
+            && !info.pending_uploads;
+        match recording.advance(settled) {
+            video::Next::Wait => {}
+            video::Next::Select(token) => self.runner.select(token),
+            video::Next::Capture(sink) => {
+                let (area, ppp) = (self.video_area, ctx.pixels_per_point());
+                ctx.request_screenshot(move |image| {
+                    let part = image.region(&area, Some(ppp));
+                    let [w, h] = part.resolution();
+                    sink.send(video::Frame { w, h, rgba: part.as_raw().to_vec() });
+                });
+            }
+            video::Next::Finished(message) => {
+                self.video = None;
+                if self.quit_after_video {
+                    eprintln!("{message}");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                *self.export_result.lock().unwrap() = Some(message);
+            }
         }
     }
 
@@ -522,7 +630,9 @@ impl eframe::App for App {
             self.settings.mapping.display = Display::Values;
         }
         if let Some(doc) = &self.doc {
-            self.runner.apply(doc, &mut self.settings.mapping);
+            self.runner.apply(doc, &mut self.settings.mapping, &ctx);
+            // A video is made from finished pictures; it does its own fading.
+            self.canvas.fade = if self.video.is_some() { None } else { self.runner.fade() };
         }
         if self.settings.mapping.display == Display::Contribution
             && self.doc.as_ref().is_none_or(|d| d.store.activations().is_none())
@@ -538,8 +648,9 @@ impl eframe::App for App {
             self.export_view(&ctx);
         }
 
-        egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
-        egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
+        let menu = egui::Panel::top("menu").show(ui, |ui| self.menu(ui)).response.rect;
+        let status = egui::Panel::bottom("status").show(ui, |ui| self.status(ui)).response.rect;
+        self.video_area = egui::Rect::from_min_max(menu.left_bottom(), status.right_top());
         if self.doc.is_some() {
             egui::Panel::left("tensors").default_size(290.0).show(ui, |ui| self.tensor_list(ui));
             egui::Panel::right("inspector").default_size(310.0).show(ui, |ui| self.inspector(ui));
@@ -561,11 +672,14 @@ impl eframe::App for App {
             None => self.welcome(ui),
         });
 
+        self.record(&ctx);
         self.scripted_shot(&ctx);
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if self.shot.is_none() {
+        if self.shot.is_none() && !self.quit_after_video {
+            self.settings.run_speed = Some(self.runner.speed);
+            self.settings.run_crossfade = Some(self.runner.crossfade);
             eframe::set_value(storage, SETTINGS_KEY, &self.settings);
         }
     }
