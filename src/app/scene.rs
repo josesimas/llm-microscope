@@ -18,6 +18,8 @@ use std::sync::Arc;
 const FOV: f32 = 0.6;
 /// Columns are at least this many pixels wide where the camera looks.
 const COLUMN_PX: f64 = 4.0;
+/// The same for lines, which are drawn as wide as their cell so that no gap is left between them.
+const LINE_PX: f64 = 1.0;
 /// The ground drawn reaches this many times further than the flat view would show.
 const REACH: f64 = 1.8;
 /// Tiles turned into columns per frame at most, to keep the view moving.
@@ -31,7 +33,8 @@ const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 const SHADER: &str = r#"
 struct Globals {
     view_proj: mat4x4<f32>,
-    // x: world height of a column of height 1.
+    // x: world height of a column of height 1. w: 1 when columns are drawn as lines, and then
+    // y, z: the direction on the ground that runs across the screen.
     params: vec4<f32>,
 };
 struct TileInfo {
@@ -56,11 +59,17 @@ fn vs(
     @location(3) height: f32,
     @location(4) colour: vec4<f32>,
 ) -> Out {
-    let p = vec3<f32>(
+    var p = vec3<f32>(
         tile.origin.x + (cell.x + corner.x) * tile.cell.x,
         corner.y * height * globals.params.x,
         tile.origin.y + (cell.y + corner.z) * tile.cell.y,
     );
+    if globals.params.w > 0.5 {
+        // A line: an upright strip that faces the camera, as wide as its cell.
+        let across = (corner.x - 0.5) * max(tile.cell.x, tile.cell.y);
+        p.x = tile.origin.x + (cell.x + 0.5) * tile.cell.x + across * globals.params.y;
+        p.z = tile.origin.y + (cell.y + 0.5) * tile.cell.y + across * globals.params.z;
+    }
     // Tops are lit fully, the two pairs of sides less, so that columns read as solid.
     // They also darken towards the ground, which separates neighbours of one colour.
     let from_ground = select(corner.y, 1.0 - corner.y, height < 0.0);
@@ -253,6 +262,9 @@ struct Targets {
 
 struct Gpu {
     pipeline: wgpu::RenderPipeline,
+    /// Draws every column as a thin upright strip instead of a box.
+    line_pipeline: wgpu::RenderPipeline,
+    line_vertices: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     globals: wgpu::Buffer,
     tiles: wgpu::Buffer,
@@ -343,47 +355,63 @@ impl Gpu {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("columns"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &module,
-                entry_point: Some("vs"),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: 24,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: size_of::<Instance>() as u64,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![2 => Float32x2, 3 => Float32, 4 => Unorm8x4],
-                    }),
-                ],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
-            fragment: Some(wgpu::FragmentState {
-                module: &module,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: COLOUR_FORMAT,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            multiview_mask: None,
-            cache: None,
+        let make = |topology| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("columns"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    buffers: &[
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: 24,
+                            step_mode: wgpu::VertexStepMode::Vertex,
+                            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3],
+                        }),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: size_of::<Instance>() as u64,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![2 => Float32x2, 3 => Float32, 4 => Unorm8x4],
+                        }),
+                    ],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                primitive: wgpu::PrimitiveState { topology, ..wgpu::PrimitiveState::default() },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(wgpu::CompareFunction::Less),
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
+                multisample: wgpu::MultisampleState { count: SAMPLES, mask: !0, alpha_to_coverage_enabled: false },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: COLOUR_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make(wgpu::PrimitiveTopology::TriangleList);
+        let line_pipeline = make(wgpu::PrimitiveTopology::TriangleStrip);
+        // A line is an upright strip, lit like the top of a column; the shader turns it to the camera.
+        let line: [[f32; 6]; 4] = [
+            [0.0, 0.0, 0.5, 0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.5, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.5, 0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.5, 0.0, 1.0, 0.0],
+        ];
+        let line_vertices = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("column line"),
+            contents: bytemuck::cast_slice(&line),
+            usage: wgpu::BufferUsages::VERTEX,
         });
         let (vertices, indices) = box_mesh();
         let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -398,6 +426,8 @@ impl Gpu {
         });
         Self {
             pipeline,
+            line_pipeline,
+            line_vertices,
             bind_group,
             globals,
             tiles,
@@ -660,8 +690,8 @@ impl Scene {
                     _ => doc.store.stats(views[0]),
                 };
                 // The level whose columns are COLUMN_PX to twice that wide at the centre.
-                let level =
-                    ((COLUMN_PX / zoom / geom.stride as f64).log2().ceil().max(0.0) as u8).min(geom.max_level());
+                let wide = if settings.lines { LINE_PX } else { COLUMN_PX };
+                let level = ((wide / zoom / geom.stride as f64).log2().ceil().max(0.0) as u8).min(geom.max_level());
                 if level >= STORED_LEVEL {
                     wanted_views.extend_from_slice(views);
                 }
@@ -772,8 +802,10 @@ impl Scene {
         // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
         let column = (vh / zoom) as f32 * 0.09 * settings.column_height;
         let reach_far = distance * (1.0 + REACH as f32 * 3.0);
-        let globals =
-            Globals { view_proj: eye.view_proj(aspect, distance * 0.02, reach_far), params: [column, 0.0, 0.0, 0.0] };
+        let globals = Globals {
+            view_proj: eye.view_proj(aspect, distance * 0.02, reach_far),
+            params: [column, eye.right[0], eye.right[2], settings.lines as u8 as f32],
+        };
         state.queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&globals));
         let stride = gpu.tile_stride as usize;
         let mut tile_data = vec![0u8; draws.len() * stride];
@@ -808,15 +840,24 @@ impl Scene {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&gpu.pipeline);
-            pass.set_vertex_buffer(0, gpu.vertices.slice(..));
-            pass.set_index_buffer(gpu.indices.slice(..), wgpu::IndexFormat::Uint16);
+            if settings.lines {
+                pass.set_pipeline(&gpu.line_pipeline);
+                pass.set_vertex_buffer(0, gpu.line_vertices.slice(..));
+            } else {
+                pass.set_pipeline(&gpu.pipeline);
+                pass.set_vertex_buffer(0, gpu.vertices.slice(..));
+                pass.set_index_buffer(gpu.indices.slice(..), wgpu::IndexFormat::Uint16);
+            }
             for (i, (_, key)) in draws.iter().enumerate() {
                 let columns = &self.columns[key];
                 let Some(buffer) = &columns.buffer else { continue };
                 pass.set_bind_group(0, &gpu.bind_group, &[(i * stride) as u32]);
                 pass.set_vertex_buffer(1, buffer.slice(..));
-                pass.draw_indexed(0..gpu.index_count, 0, 0..columns.count);
+                if settings.lines {
+                    pass.draw(0..4, 0..columns.count);
+                } else {
+                    pass.draw_indexed(0..gpu.index_count, 0, 0..columns.count);
+                }
             }
         }
         state.queue.submit([encoder.finish()]);

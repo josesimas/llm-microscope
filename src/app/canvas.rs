@@ -88,6 +88,8 @@ pub struct ViewSettings {
     pub columns: bool,
     /// Height of the columns, as a multiple of the usual.
     pub column_height: f32,
+    /// In 3D, draw each column as a vertical line one pixel wide.
+    pub lines: bool,
     pub background: Background,
     /// Where the weights are placed.
     pub arrangement: Arrangement,
@@ -102,6 +104,7 @@ impl Default for ViewSettings {
             minimap: true,
             columns: false,
             column_height: 1.0,
+            lines: false,
             background: Background::Dark,
             arrangement: Arrangement::Logical,
         }

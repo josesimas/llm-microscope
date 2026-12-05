@@ -118,6 +118,7 @@ impl App {
                 ui.checkbox(&mut self.settings.view.minimap, "Minimap");
                 ui.separator();
                 ui.checkbox(&mut self.settings.view.columns, "3D columns");
+                ui.checkbox(&mut self.settings.view.lines, "3D: lines instead of columns");
                 ui.menu_button("Arrangement", |ui| {
                     for a in Arrangement::ALL {
                         ui.radio_value(&mut self.settings.view.arrangement, a, a.label());
@@ -370,6 +371,14 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label("Height");
                     ui.add(egui::Slider::new(&mut view.column_height, 0.05..=4.0).logarithmic(true));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Drawn as");
+                    ui.selectable_value(&mut view.lines, false, "Columns");
+                    ui.selectable_value(&mut view.lines, true, "Lines")
+                        .on_hover_text(
+                            "A thin vertical line for every weight instead of a solid column: one to two pixels wide, \n                             side by side without gaps.",
+                        );
                 });
             }
             ui.separator();

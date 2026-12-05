@@ -108,7 +108,11 @@ From the command line: `--arrangement physical` or `--arrangement sorted`.
 is a column as high as its value, in the colour it has in the flat view. Positive weights rise
 from the ground and negative ones sink below it. Zoomed out, a column stands for a group of
 weights and its height is what *Zoomed out* makes of them, so RMS and the other magnitudes rise
-from the low end of the colour scale. *Height* stretches or flattens the columns.
+from the low end of the colour scale. *Height* stretches or flattens the columns. *Drawn as:
+Lines* replaces every column by a thin vertical line, one to two pixels wide in the middle of
+the view. The lines of a tensor stand side by side without gaps, so there are sixteen times as
+many as columns; a weight of zero has no line at all. Zoomed in beyond one weight per pixel a
+line is as wide as its weight.
 
 - Drag to turn the view and to look from higher or lower.
 - Right-drag, middle-drag or Shift-drag to move over the ground; the arrow keys work too.

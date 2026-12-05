@@ -19,6 +19,7 @@ Usage: llm-microscope [FILE] [options]
   --new-tokens N       tokens to generate after the prompt (default 12)
   --token N            with --prompt: select token N instead of the last one
   --3d                 show the weights as columns in 3D
+  --lines              as --3d, with thin lines side by side instead of columns
   --background NAME    dark | white | sweep
   --arrangement NAME   logical | physical | sorted
   --highlight LO:HI    with --select: pick out that tensor's weights from LO up to HI
@@ -53,6 +54,7 @@ fn parse_args() -> Result<app::Options, String> {
             }
             "--token" => o.token = Some(value("--token")?.parse().map_err(|_| "--token needs a number".to_string())?),
             "--3d" => o.columns = true,
+            "--lines" => o.lines = true,
             "--background" => o.background = Some(value("--background")?),
             "--arrangement" => o.arrangement = Some(value("--arrangement")?),
             "--highlight" => {

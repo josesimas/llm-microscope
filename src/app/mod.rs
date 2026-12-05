@@ -171,6 +171,8 @@ pub struct Options {
     pub token: Option<usize>,
     /// Start in the 3D view.
     pub columns: bool,
+    /// Start in the 3D view, with lines instead of columns.
+    pub lines: bool,
     /// `dark`, `white` or `sweep`.
     pub background: Option<String>,
     /// `logical`, `physical` or `sorted`.
@@ -311,6 +313,10 @@ impl App {
         }
         if app.options.columns {
             app.settings.view.columns = true;
+        }
+        if app.options.lines {
+            app.settings.view.columns = true;
+            app.settings.view.lines = true;
         }
         if let Some(a) = &app.options.arrangement {
             app.settings.view.arrangement = match a.as_str() {
