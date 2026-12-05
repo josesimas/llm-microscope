@@ -1,0 +1,360 @@
+//! Making tiles: directly from the weights, by reducing four child tiles, or by sampling.
+
+use super::tile::{Accum, Geom, Planes, STORED_LEVEL, TILE, Texel, Tile, TileData, View};
+use crate::decode::decode_range;
+use crate::source::{DType, Model};
+use anyhow::Result;
+use rayon::prelude::*;
+use std::collections::HashMap;
+
+/// Reads rows of one tensor view.
+pub struct Reader<'a> {
+    bytes: &'a [u8],
+    dtype: DType,
+    pub geom: Geom,
+    tmp: Vec<f32>,
+}
+
+impl<'a> Reader<'a> {
+    pub fn new(model: &'a Model, view: View) -> Result<Self> {
+        let meta = &model.tensors[view.tensor as usize];
+        Ok(Self {
+            bytes: model.tensor_bytes(meta)?,
+            dtype: meta.dtype,
+            geom: Geom::new(meta, view.mode),
+            tmp: Vec::new(),
+        })
+    }
+
+    /// Reads weights `start..` in flattened tensor order, ignoring the view's stride.
+    pub fn read_flat(&mut self, start: u64, out: &mut [f32]) -> Result<()> {
+        decode_range(self.bytes, self.dtype, self.geom.kind, start, out)
+    }
+
+    /// Reads view cells `c0 .. c0 + out.len()` of row `r`. Returns how many of them exist;
+    /// cells past the end of a partly filled last row are left untouched.
+    pub fn read_row(&mut self, r: u64, c0: u64, out: &mut [f32]) -> Result<usize> {
+        let g = self.geom;
+        let first = r * g.real_cols + c0 * g.stride;
+        if first + g.chan >= g.count {
+            return Ok(0);
+        }
+        // Cell i is valid when first + i * stride + chan < count.
+        let valid = ((g.count - first - g.chan).div_ceil(g.stride)).min(out.len() as u64) as usize;
+        if g.stride == 1 {
+            decode_range(self.bytes, self.dtype, g.kind, first, &mut out[..valid])?;
+        } else {
+            let stride = g.stride as usize;
+            let need = ((valid * stride) as u64).min(g.count - first) as usize;
+            self.tmp.resize(need, 0.0);
+            decode_range(self.bytes, self.dtype, g.kind, first, &mut self.tmp)?;
+            for (i, o) in out[..valid].iter_mut().enumerate() {
+                *o = self.tmp[i * stride + g.chan as usize];
+            }
+        }
+        Ok(valid)
+    }
+}
+
+/// Builds a tile from every weight it covers.
+pub fn build_direct(reader: &mut Reader, level: u8, tx: u32, ty: u32) -> Result<Option<Tile>> {
+    let g = reader.geom;
+    let Some((w, h)) = g.tile_size(level, tx, ty) else { return Ok(None) };
+    let (wu, hu) = (w as usize, h as usize);
+    let s = 1u64 << level;
+    let x0 = tx as u64 * TILE as u64 * s;
+    let y0 = ty as u64 * TILE as u64 * s;
+
+    if level == 0 {
+        let mut values = vec![0f32; wu * hu];
+        let mut valid_per_row = Vec::with_capacity(hu);
+        for y in 0..hu {
+            valid_per_row.push(reader.read_row(y0 + y as u64, x0, &mut values[y * wu..(y + 1) * wu])?);
+        }
+        if valid_per_row.iter().all(|&v| v == wu) {
+            return Ok(Some(Tile { w, h, level, preview: false, data: TileData::Values(values) }));
+        }
+        let mut planes = Planes::with_len(wu * hu);
+        for y in 0..hu {
+            for x in 0..valid_per_row[y] {
+                planes.set(y * wu + x, Texel::from_value(values[y * wu + x]));
+            }
+        }
+        return Ok(Some(Tile { w, h, level, preview: false, data: TileData::Stats(planes) }));
+    }
+
+    let seg = ((wu as u64 * s).min(g.cols - x0)) as usize;
+    let su = s as usize;
+    let mut buf = vec![0f32; seg];
+    let mut accs = vec![Accum::default(); wu];
+    let mut planes = Planes::with_len(wu * hu);
+    for y in 0..hu {
+        accs.fill(Accum::default());
+        let r0 = y0 + y as u64 * s;
+        for r in r0..(r0 + s).min(g.rows) {
+            let valid = reader.read_row(r, x0, &mut buf)?;
+            for (j, acc) in accs.iter_mut().enumerate() {
+                let lo = j * su;
+                if lo >= valid {
+                    break;
+                }
+                acc.add_slice(&buf[lo..(lo + su).min(valid)]);
+            }
+        }
+        for (x, acc) in accs.iter().enumerate() {
+            planes.set(y * wu + x, acc.texel());
+        }
+    }
+    Ok(Some(Tile { w, h, level, preview: false, data: TileData::Stats(planes) }))
+}
+
+/// Builds a tile of size `w × h` at `level` from its four children at `level - 1`, given in the
+/// order (0,0), (1,0), (0,1), (1,1). Missing children contribute nothing.
+pub fn reduce(children: [Option<&Tile>; 4], w: u32, h: u32, level: u8) -> Tile {
+    let mut planes = Planes::with_len((w * h) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = Accum::default();
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let cx = 2 * x + dx;
+                    let cy = 2 * y + dy;
+                    let child = children[((cy / TILE) * 2 + cx / TILE) as usize];
+                    if let Some(c) = child {
+                        let (lx, ly) = (cx % TILE, cy % TILE);
+                        if lx < c.w && ly < c.h {
+                            acc.add_texel(c.texel(lx, ly));
+                        }
+                    }
+                }
+            }
+            planes.set((y * w + x) as usize, acc.texel());
+        }
+    }
+    Tile { w, h, level, preview: false, data: TileData::Stats(planes) }
+}
+
+/// Weights sampled per texel by [`build_preview`].
+const PREVIEW_RUN: u64 = 32;
+
+/// Builds an approximate tile by reading a short run of weights from the middle of each texel.
+pub fn build_preview(reader: &mut Reader, level: u8, tx: u32, ty: u32) -> Result<Option<Tile>> {
+    let g = reader.geom;
+    let Some((w, h)) = g.tile_size(level, tx, ty) else { return Ok(None) };
+    let s = 1u64 << level;
+    let run = s.min(PREVIEW_RUN);
+    let x0 = tx as u64 * TILE as u64 * s;
+    let y0 = ty as u64 * TILE as u64 * s;
+    let mut buf = vec![0f32; run as usize];
+    let mut planes = Planes::with_len((w * h) as usize);
+    for y in 0..h as u64 {
+        let top = y0 + y * s;
+        let r = (top + (s.min(g.rows - top)) / 2).min(g.rows - 1);
+        for x in 0..w as u64 {
+            let left = x0 + x * s;
+            let span = s.min(g.cols - left);
+            let len = run.min(span);
+            let c = left + (span - len) / 2;
+            let valid = reader.read_row(r, c, &mut buf[..len as usize])?;
+            let mut acc = Accum::default();
+            acc.add_slice(&buf[..valid]);
+            planes.set((y * w as u64 + x) as usize, acc.texel());
+        }
+    }
+    Ok(Some(Tile { w, h, level, preview: true, data: TileData::Stats(planes) }))
+}
+
+/// Every stored level of one view, built in memory.
+pub struct BuiltPyramid {
+    /// `(level, tx, ty) → tile` for levels `STORED_LEVEL ..= max_level`.
+    pub tiles: HashMap<(u8, u32, u32), Tile>,
+    pub first_level: u8,
+    pub max_level: u8,
+    /// Size of the view at level 0.
+    pub rows: u64,
+    pub cols: u64,
+}
+
+/// Builds all stored levels of a view. Returns `None` when the view is too small to have any.
+/// `cancel` is polled between tiles.
+pub fn build_pyramid(model: &Model, view: View, cancel: &(dyn Fn() -> bool + Sync)) -> Result<Option<BuiltPyramid>> {
+    let geom = Geom::new(&model.tensors[view.tensor as usize], view.mode);
+    let max_level = geom.max_level();
+    if geom.is_empty() || max_level < STORED_LEVEL {
+        return Ok(None);
+    }
+    let (nx, ny) = geom.tiles(STORED_LEVEL);
+    let coords: Vec<(u32, u32)> = (0..ny).flat_map(|ty| (0..nx).map(move |tx| (tx, ty))).collect();
+    let base: Vec<((u32, u32), Tile)> = coords
+        .par_iter()
+        .map_init(
+            || Reader::new(model, view),
+            |reader, &(tx, ty)| -> Result<Option<((u32, u32), Tile)>> {
+                if cancel() {
+                    anyhow::bail!("cancelled");
+                }
+                let reader = reader.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+                Ok(build_direct(reader, STORED_LEVEL, tx, ty)?.map(|t| ((tx, ty), t)))
+            },
+        )
+        .collect::<Result<Vec<_>>>()?
+        .into_iter()
+        .flatten()
+        .collect();
+
+    let mut tiles: HashMap<(u8, u32, u32), Tile> =
+        base.into_iter().map(|((tx, ty), t)| ((STORED_LEVEL, tx, ty), t)).collect();
+    for level in STORED_LEVEL + 1..=max_level {
+        let (nx, ny) = geom.tiles(level);
+        for ty in 0..ny {
+            for tx in 0..nx {
+                let Some((w, h)) = geom.tile_size(level, tx, ty) else { continue };
+                let child = |dx: u32, dy: u32| tiles.get(&(level - 1, 2 * tx + dx, 2 * ty + dy));
+                let tile = reduce([child(0, 0), child(1, 0), child(0, 1), child(1, 1)], w, h, level);
+                tiles.insert((level, tx, ty), tile);
+            }
+        }
+    }
+    Ok(Some(BuiltPyramid { tiles, first_level: STORED_LEVEL, max_level, rows: geom.rows, cols: geom.cols }))
+}
+
+#[cfg(test)]
+pub(crate) mod test_util {
+    use crate::source::{Model, SourceFile, safetensors};
+    use std::io::Write;
+
+    /// Writes a one-tensor F32 safetensors file and opens it.
+    pub fn model_from_f32(shape: &[u64], values: &[f32]) -> (tempfile::NamedTempFile, Model) {
+        let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let file = safetensors::build(&[("t", "F32", shape, &bytes)], &[]);
+        let mut tmp = tempfile::NamedTempFile::new().unwrap();
+        tmp.write_all(&file).unwrap();
+        tmp.flush().unwrap();
+        let src = SourceFile::open(tmp.path()).unwrap();
+        let (tensors, metadata) = safetensors::parse(src.all(), 0).unwrap();
+        let model = Model { files: vec![src], tensors, metadata, format: "safetensors" };
+        (tmp, model)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_util::model_from_f32;
+    use super::*;
+    use crate::pyramid::tile::ViewMode;
+    use proptest::prelude::*;
+
+    fn pseudo(n: usize) -> Vec<f32> {
+        let mut x = 0x2545F491u32;
+        (0..n)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                (x as f32 / u32::MAX as f32) - 0.5
+            })
+            .collect()
+    }
+
+    const SCALAR: View = View { tensor: 0, mode: ViewMode::Scalar };
+
+    #[test]
+    fn level_zero_is_the_weights() {
+        let values = pseudo(300 * 5);
+        let (_tmp, model) = model_from_f32(&[5, 300], &values);
+        let mut r = Reader::new(&model, SCALAR).unwrap();
+        let t = build_direct(&mut r, 0, 1, 0).unwrap().unwrap();
+        assert_eq!((t.w, t.h), (44, 5));
+        assert_eq!(t.texel(0, 2).mean, values[2 * 300 + 256]);
+        assert!(build_direct(&mut r, 0, 2, 0).unwrap().is_none());
+    }
+
+    #[test]
+    fn folded_vector_marks_padding_empty() {
+        let values = pseudo(1000);
+        let (_tmp, model) = model_from_f32(&[1000], &values);
+        let mut r = Reader::new(&model, SCALAR).unwrap();
+        let t = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
+        assert_eq!((t.w, t.h), (32, 32));
+        assert_eq!(t.texel(7, 31).n, 1); // weight 999
+        assert_eq!(t.texel(8, 31).n, 0); // padding
+        let top = build_direct(&mut r, 5, 0, 0).unwrap().unwrap();
+        assert_eq!(top.texel(0, 0).n, 1000);
+    }
+
+    #[test]
+    fn rgb_channels_pick_every_third_column() {
+        let values: Vec<f32> = (0..20).map(|v| v as f32).collect();
+        let (_tmp, model) = model_from_f32(&[2, 10], &values);
+        let mut r = Reader::new(&model, View { tensor: 0, mode: ViewMode::Rgb(1) }).unwrap();
+        let t = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
+        assert_eq!((t.w, t.h), (3, 2));
+        assert_eq!(t.data, TileData::Values(vec![1.0, 4.0, 7.0, 11.0, 14.0, 17.0]));
+    }
+
+    #[test]
+    fn non_finite_values_stay_flagged_up_the_pyramid() {
+        let mut values = pseudo(64 * 64);
+        values[1234] = f32::NAN;
+        let (_tmp, model) = model_from_f32(&[64, 64], &values);
+        let p = build_pyramid(&model, SCALAR, &|| false).unwrap().unwrap();
+        let top = &p.tiles[&(p.max_level, 0, 0)];
+        let t = top.texel(0, 0);
+        assert_eq!(t.n, 64 * 64 - 1);
+        assert_eq!(t.flags, crate::pyramid::tile::FLAG_NAN);
+    }
+
+    #[test]
+    fn preview_matches_exact_when_texels_are_small() {
+        let values = pseudo(64 * 64);
+        let (_tmp, model) = model_from_f32(&[64, 64], &values);
+        let mut r = Reader::new(&model, SCALAR).unwrap();
+        // At level 0 the preview run covers the whole texel.
+        let exact = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
+        let preview = build_preview(&mut r, 0, 0, 0).unwrap().unwrap();
+        for y in 0..64 {
+            for x in 0..64 {
+                assert_eq!(exact.texel(x, y).mean, preview.texel(x, y).mean);
+            }
+        }
+        assert!(preview.preview);
+    }
+
+    fn close(a: f32, b: f32) -> bool {
+        (a - b).abs() <= 1e-5 * (1.0 + a.abs().max(b.abs()))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(24))]
+        /// A tile reduced from its children equals the tile computed straight from the weights.
+        #[test]
+        fn reduce_equals_direct(rows in 1u64..700, cols in 1u64..700, level in 1u8..4) {
+            let values = pseudo((rows * cols) as usize);
+            let (_tmp, model) = model_from_f32(&[rows, cols], &values);
+            let mut r = Reader::new(&model, SCALAR).unwrap();
+            let geom = r.geom;
+            prop_assume!(level <= geom.max_level());
+            let (nx, ny) = geom.tiles(level);
+            for ty in 0..ny {
+                for tx in 0..nx {
+                    let direct = build_direct(&mut r, level, tx, ty).unwrap().unwrap();
+                    let mut kids = Vec::new();
+                    for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                        kids.push(build_direct(&mut r, level - 1, 2 * tx + dx, 2 * ty + dy).unwrap());
+                    }
+                    let reduced = reduce([kids[0].as_ref(), kids[1].as_ref(), kids[2].as_ref(), kids[3].as_ref()], direct.w, direct.h, level);
+                    for y in 0..direct.h {
+                        for x in 0..direct.w {
+                            let (a, b) = (direct.texel(x, y), reduced.texel(x, y));
+                            prop_assert_eq!(a.n, b.n);
+                            prop_assert_eq!(a.min, b.min);
+                            prop_assert_eq!(a.max, b.max);
+                            prop_assert!(close(a.mean, b.mean), "mean {} vs {}", a.mean, b.mean);
+                            prop_assert!(close(a.mean_sq, b.mean_sq));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,520 @@
+//! Menu bar, status bar, tensor list and inspector.
+
+use super::App;
+use super::canvas::format_value;
+use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
+use llm_microscope::decode::DecodeKind;
+use llm_microscope::mapping::{Centre, Colormap, Curve, Display, Mapping, RangeMode, Scope};
+use llm_microscope::pyramid::disk::cache_size;
+use llm_microscope::pyramid::{Aggregate, BuildState, TensorStats, View, ViewMode};
+use std::path::PathBuf;
+
+pub fn human_bytes(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = n as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", UNITS[u]) }
+}
+
+pub fn human_count(n: u64) -> String {
+    let v = n as f64;
+    if v >= 1e9 {
+        format!("{:.2} B", v / 1e9)
+    } else if v >= 1e6 {
+        format!("{:.1} M", v / 1e6)
+    } else if v >= 1e3 {
+        format!("{:.1} K", v / 1e3)
+    } else {
+        n.to_string()
+    }
+}
+
+impl App {
+    pub(super) fn menu(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("Open…").clicked() {
+                    ui.close();
+                    self.open_dialog(&ctx);
+                }
+                if ui.button("Open sample model").clicked() {
+                    ui.close();
+                    self.open_sample(&ctx);
+                }
+                ui.menu_button("Recent", |ui| {
+                    if self.settings.recent.is_empty() {
+                        ui.weak("No recent files");
+                    }
+                    let mut pick = None;
+                    for r in &self.settings.recent {
+                        let name =
+                            PathBuf::from(r).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                        if ui.button(name).on_hover_text(r).clicked() {
+                            pick = Some(PathBuf::from(r));
+                        }
+                    }
+                    if let Some(p) = pick {
+                        ui.close();
+                        self.open(&p, &ctx);
+                    }
+                });
+                ui.separator();
+                if ui.add_enabled(self.doc.is_some(), egui::Button::new("Export view as PNG…")).clicked() {
+                    ui.close();
+                    self.export_requested = true;
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.button("Fit whole model    F").clicked() {
+                    self.selected = None;
+                    self.canvas.fit_all = true;
+                    ui.close();
+                }
+                if ui.button("One weight per pixel    1").clicked() {
+                    if let Some(doc) = &self.doc {
+                        let f = 1.0 / self.canvas.camera.zoom;
+                        self.canvas.zoom_by(doc, f);
+                    }
+                    ui.close();
+                }
+                ui.separator();
+                ui.checkbox(&mut self.settings.view.labels, "Tensor names");
+                ui.checkbox(&mut self.settings.view.outlines, "Tensor outlines");
+                ui.checkbox(&mut self.settings.view.values, "Weight values at high zoom");
+                ui.checkbox(&mut self.settings.view.minimap, "Minimap");
+            });
+            ui.menu_button("Cache", |ui| {
+                let mut background = self.settings.background_build.unwrap_or(true);
+                if ui
+                    .checkbox(&mut background, "Build zoom levels for the whole model in the background")
+                    .on_hover_text("When off, only tensors that are on screen are processed.")
+                    .changed()
+                {
+                    self.settings.background_build = Some(background);
+                    if let Some(doc) = &self.doc {
+                        doc.store.set_background(background);
+                    }
+                }
+                ui.separator();
+                let size = *self.cache_size.get_or_insert_with(|| cache_size(&self.cache_root));
+                ui.label(format!("Cache on disk: {}", human_bytes(size)));
+                ui.weak(self.cache_root.display().to_string());
+                if ui.button("Refresh size").clicked() {
+                    self.cache_size = None;
+                }
+                if ui.button("Clear cache").clicked() {
+                    ui.close();
+                    self.clear_cache(&ctx);
+                }
+            });
+        });
+    }
+
+    pub(super) fn status(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            if let Some(e) = &self.error {
+                ui.colored_label(Color32::from_rgb(255, 120, 110), e);
+                return;
+            }
+            let Some(doc) = &self.doc else {
+                ui.weak("No model open");
+                return;
+            };
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let z = self.canvas.camera.zoom;
+                let zoom = if z >= 1.0 { format!("{z:.1} px per weight") } else { format!("{:.0} weights per px", 1.0 / (z * z)) };
+                ui.monospace(zoom);
+                ui.separator();
+                let p = doc.store.progress();
+                if p.built < p.total {
+                    let text = if doc.store.background() || p.built > 0 {
+                        format!("Zoom levels: {} / {} tensors", p.built, p.total)
+                    } else {
+                        "Zoom levels: on demand".to_string()
+                    };
+                    ui.add(egui::ProgressBar::new(p.built as f32 / p.total.max(1) as f32).desired_width(90.0));
+                    ui.label(text);
+                    ui.separator();
+                }
+                if self.canvas.info.preview_tiles > 0 {
+                    ui.label(RichText::new("Sampled preview").color(Color32::from_rgb(255, 196, 86))).on_hover_text(
+                        "Some of what is shown is drawn from a sample of the weights. It is replaced once every weight has been read.",
+                    );
+                    ui.separator();
+                }
+                if let Some(msg) = self.export_result.lock().unwrap().clone() {
+                    ui.weak(msg);
+                    ui.separator();
+                }
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match &self.canvas.hover {
+                    Some(h) => {
+                        let meta = &doc.model.tensors[h.tensor as usize];
+                        let mut text = format!("{}   row {}  col {}", meta.name, h.row, h.col);
+                        match (h.index, h.value) {
+                            (None, _) => text += "   (padding)",
+                            (_, Some(v)) => text += &format!("   value {}", format_value_exact(v)),
+                            _ => {}
+                        }
+                        if let Some(c) = h.code {
+                            text += &format!("   code {c}");
+                        }
+                        ui.add(egui::Label::new(RichText::new(text).monospace()).truncate());
+                    }
+                    None => {
+                        ui.weak("Scroll to zoom, drag to pan, click a tensor to inspect it, double-click to fit it");
+                    }
+                });
+            });
+        });
+    }
+
+    pub(super) fn welcome(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::from_rgb(14, 15, 17));
+        ui.vertical_centered(|ui| {
+            ui.add_space(ui.available_height() * 0.3);
+            ui.heading("LLM Microscope");
+            ui.add_space(6.0);
+            ui.label("Open a safetensors or GGUF file, or drop one on this window.");
+            ui.add_space(14.0);
+            if ui.button("  Open a model…  ").clicked() {
+                self.open_dialog(&ctx);
+            }
+            ui.add_space(4.0);
+            if ui.button("  Open the sample model  ").clicked() {
+                self.open_sample(&ctx);
+            }
+            if let Some(e) = &self.error {
+                ui.add_space(14.0);
+                ui.colored_label(Color32::from_rgb(255, 120, 110), e);
+            }
+        });
+    }
+
+    pub(super) fn tensor_list(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = &self.doc else { return };
+        ui.add_space(4.0);
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Filter tensors by name")
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(2.0);
+        let needle = self.search.to_lowercase();
+        let mut clicked = None;
+        let row = |ui: &mut egui::Ui, t: u32, label: &str, selected: Option<u32>| -> bool {
+            let meta = &doc.model.tensors[t as usize];
+            let text = format!("{label}   {}  {}", meta.shape_string(), meta.dtype.name());
+            let r = ui.add(egui::Button::selectable(selected == Some(t), text).truncate());
+            r.on_hover_text(format!(
+                "{}\n{} · {} · {}",
+                meta.name,
+                meta.shape_string(),
+                meta.dtype.name(),
+                human_bytes(meta.byte_len)
+            ))
+            .clicked()
+        };
+        if !needle.is_empty() {
+            let matches: Vec<u32> = (0..doc.model.tensors.len() as u32)
+                .filter(|&i| doc.model.tensors[i as usize].name.to_lowercase().contains(&needle))
+                .collect();
+            ui.weak(format!("{} of {} tensors", matches.len(), doc.model.tensors.len()));
+            let h = ui.text_style_height(&egui::TextStyle::Button) + 2.0;
+            egui::ScrollArea::vertical().auto_shrink(false).show_rows(ui, h, matches.len(), |ui, range| {
+                for &t in &matches[range] {
+                    if row(ui, t, &doc.model.tensors[t as usize].name, self.selected) {
+                        clicked = Some(t);
+                    }
+                }
+            });
+        } else {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                for group in &doc.layout.groups {
+                    let weights: u64 = group.tensors.iter().map(|&t| doc.model.tensors[t as usize].count).sum();
+                    let title = format!("{}   ({}, {})", group.label, group.tensors.len(), human_count(weights));
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(&group.label)
+                        .default_open(doc.layout.groups.len() <= 3)
+                        .show(ui, |ui| {
+                            for &t in &group.tensors {
+                                let name = &doc.model.tensors[t as usize].name;
+                                // Inside a block, the block prefix is noise.
+                                let short = name
+                                    .strip_prefix(group.label.as_str())
+                                    .map(|s| s.trim_start_matches('.'))
+                                    .unwrap_or(name);
+                                if row(ui, t, short, self.selected) {
+                                    clicked = Some(t);
+                                }
+                            }
+                        });
+                }
+            });
+        }
+        if let Some(t) = clicked {
+            self.selected = Some(t);
+            self.canvas.fit_tensor = Some(t);
+        }
+    }
+
+    pub(super) fn inspector(&mut self, ui: &mut egui::Ui) {
+        let Some(doc) = &self.doc else { return };
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.add_space(4.0);
+            ui.strong("Display");
+            mapping_controls(ui, &mut self.settings.mapping);
+            ui.separator();
+
+            let shown = self.selected.or(self.canvas.hover.as_ref().map(|h| h.tensor));
+            ui.strong(if self.selected.is_some() { "Selected tensor" } else { "Tensor under pointer" });
+            match shown {
+                None => {
+                    ui.weak("Point at a tensor, or click one to keep it here.");
+                }
+                Some(t) => {
+                    let meta = &doc.model.tensors[t as usize];
+                    ui.add(egui::Label::new(RichText::new(&meta.name).monospace()).wrap());
+                    let kind = if self.settings.mapping.display == Display::Codes && meta.dtype.is_quantized() {
+                        DecodeKind::Codes
+                    } else {
+                        DecodeKind::Values
+                    };
+                    let stats = doc.store.stats(t, kind);
+                    egui::Grid::new("tensor-grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                        let mut kv = |k: &str, v: String| {
+                            ui.weak(k);
+                            ui.monospace(v);
+                            ui.end_row();
+                        };
+                        kv("Shape", meta.shape_string());
+                        kv("Type", meta.dtype.name());
+                        kv("Weights", format!("{} ({})", meta.count, human_count(meta.count)));
+                        kv("Size", human_bytes(meta.byte_len));
+                        if meta.rows * meta.cols != meta.count || meta.shape.len() != 2 {
+                            kv("Drawn as", format!("{} × {}", meta.rows, meta.cols));
+                        }
+                        if let Some(s) = &stats {
+                            let approx = if s.exact { "" } else { " ≈" };
+                            kv("Mean", format!("{}{approx}", format_value(s.mean)));
+                            kv("Std dev", format!("{}{approx}", format_value(s.std)));
+                            kv("Min", format!("{}{approx}", format_value(s.min)));
+                            kv("Max", format!("{}{approx}", format_value(s.max)));
+                            if s.has_nan || s.has_inf {
+                                let what = match (s.has_nan, s.has_inf) {
+                                    (true, true) => "NaN and Inf",
+                                    (true, false) => "NaN",
+                                    _ => "Inf",
+                                };
+                                kv("Non-finite", what.to_string());
+                            }
+                        }
+                    });
+                    if !meta.drawable() {
+                        ui.weak("This tensor's type cannot be decoded, so it is not drawn.");
+                    } else if let Some(s) = &stats {
+                        if !s.exact {
+                            let state = doc.store.build_state(View { tensor: t, mode: ViewMode::Scalar });
+                            let note = match state {
+                                BuildState::Failed => "≈ from a sample; reading the full tensor failed.",
+                                _ => "≈ from a sample; exact once the tensor has been read in full.",
+                            };
+                            ui.weak(note);
+                        }
+                        ui.add_space(4.0);
+                        histogram(ui, s, &self.settings.mapping, kind == DecodeKind::Codes);
+                    } else {
+                        ui.weak("Reading statistics…");
+                    }
+                    if self.selected.is_some() && ui.button("Clear selection").clicked() {
+                        self.selected = None;
+                    }
+                }
+            }
+            ui.separator();
+
+            ui.strong("Model");
+            egui::Grid::new("model-grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
+                let mut kv = |k: &str, v: String| {
+                    ui.weak(k);
+                    ui.add(egui::Label::new(RichText::new(v).monospace()).wrap());
+                    ui.end_row();
+                };
+                kv("File", doc.model.display_name());
+                if doc.model.files.len() > 1 {
+                    kv("Parts", doc.model.files.len().to_string());
+                }
+                kv("Format", doc.model.format.to_string());
+                kv("Size", human_bytes(doc.model.total_bytes()));
+                kv("Tensors", doc.model.tensors.len().to_string());
+                kv("Weights", format!("{} ({})", doc.model.total_weights(), human_count(doc.model.total_weights())));
+            });
+            egui::CollapsingHeader::new("Weights by type").default_open(true).show(ui, |ui| {
+                let mut by_type: Vec<(String, u64)> = Vec::new();
+                for t in &doc.model.tensors {
+                    let name = t.dtype.name();
+                    match by_type.iter_mut().find(|(n, _)| *n == name) {
+                        Some(e) => e.1 += t.count,
+                        None => by_type.push((name, t.count)),
+                    }
+                }
+                by_type.sort_by_key(|e| std::cmp::Reverse(e.1));
+                let total = doc.model.total_weights().max(1) as f64;
+                for (name, count) in by_type {
+                    ui.monospace(format!("{name:<8} {:>5.1} %   {}", count as f64 / total * 100.0, human_count(count)));
+                }
+            });
+            if !doc.model.metadata.is_empty() {
+                egui::CollapsingHeader::new(format!("Metadata ({})", doc.model.metadata.len())).show(ui, |ui| {
+                    for (k, v) in &doc.model.metadata {
+                        ui.add(egui::Label::new(RichText::new(k).weak().small()).wrap());
+                        ui.add(egui::Label::new(RichText::new(v).monospace().small()).wrap());
+                        ui.add_space(3.0);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Every digit of an `f32`, for the readout of a single weight.
+fn format_value_exact(v: f32) -> String {
+    if v != 0.0 && v.is_finite() && !(1e-4..1e6).contains(&v.abs()) { format!("{v:e}") } else { format!("{v}") }
+}
+
+fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping) {
+    egui::Grid::new("mapping-grid").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
+        ui.label("Show");
+        egui::ComboBox::from_id_salt("display")
+            .selected_text(match m.display {
+                Display::Values => "Weight values",
+                Display::RgbTriples => "RGB triples",
+                Display::Codes => "Quantization codes",
+            })
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut m.display, Display::Values, "Weight values");
+                ui.selectable_value(&mut m.display, Display::RgbTriples, "RGB triples")
+                    .on_hover_text("Three consecutive weights in a row become the red, green and blue of one pixel.");
+                ui.selectable_value(&mut m.display, Display::Codes, "Quantization codes").on_hover_text(
+                    "The raw integers stored in quantized tensors, before scaling. Other tensors show their values.",
+                );
+            });
+        ui.end_row();
+
+        ui.label("Zoomed out").on_hover_text("How the weights under one pixel are combined when there are several.");
+        egui::ComboBox::from_id_salt("aggregate").selected_text(m.aggregate.label()).show_ui(ui, |ui| {
+            for a in Aggregate::ALL {
+                ui.selectable_value(&mut m.aggregate, a, a.label());
+            }
+        });
+        ui.end_row();
+
+        ui.label("Colours");
+        ui.add_enabled_ui(m.display != Display::RgbTriples, |ui| {
+            egui::ComboBox::from_id_salt("colormap").selected_text(m.colormap.label()).show_ui(ui, |ui| {
+                for c in Colormap::ALL {
+                    ui.selectable_value(&mut m.colormap, c, c.label());
+                }
+            });
+        });
+        ui.end_row();
+
+        ui.label("Scale");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut m.range, RangeMode::Sigma, "± σ")
+                .on_hover_text("A multiple of the standard deviation.");
+            ui.selectable_value(&mut m.range, RangeMode::MinMax, "Min – max").on_hover_text("The tensor's full range.");
+        });
+        ui.end_row();
+
+        ui.label("Width");
+        ui.add_enabled(
+            m.range == RangeMode::Sigma,
+            egui::Slider::new(&mut m.sigmas, 0.25..=12.0).logarithmic(true).suffix(" σ"),
+        );
+        ui.end_row();
+
+        ui.label("Centre").on_hover_text("The value drawn in the middle colour.");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut m.centre, Centre::Auto, "Auto")
+                .on_hover_text("Zero, unless the tensor's values sit far from zero, such as norm gains near 1.");
+            ui.selectable_value(&mut m.centre, Centre::Zero, "Zero");
+            ui.selectable_value(&mut m.centre, Centre::Mean, "Mean");
+        });
+        ui.end_row();
+
+        ui.label("Curve");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut m.curve, Curve::Linear, "Linear");
+            ui.selectable_value(&mut m.curve, Curve::Asinh, "Asinh")
+                .on_hover_text("Stretches small values and compresses large ones. Useful with the min – max scale.");
+        });
+        ui.end_row();
+
+        ui.label("Scale per");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut m.scope, Scope::Tensor, "Tensor")
+                .on_hover_text("Each tensor uses its own statistics, so every tensor has contrast.");
+            ui.selectable_value(&mut m.scope, Scope::Model, "Model")
+                .on_hover_text("One scale for all tensors, so brightness can be compared between them.");
+        });
+        ui.end_row();
+    });
+    if ui.small_button("Reset").clicked() {
+        *m = Mapping::default();
+    }
+}
+
+/// Histogram of a sample of the weights, with the colour scale of the 1:1 view marked.
+fn histogram(ui: &mut egui::Ui, stats: &TensorStats, mapping: &Mapping, codes: bool) {
+    let hist = &stats.hist;
+    let width = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 96.0), Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, Color32::from_rgb(22, 24, 28));
+    let peak = hist.bins.iter().copied().max().unwrap_or(0).max(1) as f32;
+    let n = hist.bins.len().max(1);
+    let plot = rect.shrink2(vec2(4.0, 6.0));
+    let bar_w = plot.width() / n as f32;
+    for (i, &count) in hist.bins.iter().enumerate() {
+        if count == 0 {
+            continue;
+        }
+        // Square-root height keeps the tails visible.
+        let h = (count as f32 / peak).sqrt() * plot.height();
+        let x = plot.left() + i as f32 * bar_w;
+        painter.rect_filled(
+            egui::Rect::from_min_max(pos2(x, plot.bottom() - h), pos2(x + bar_w.max(1.0), plot.bottom())),
+            0.0,
+            Color32::from_rgb(120, 150, 190),
+        );
+    }
+    let to_x = |v: f32| plot.left() + (v - hist.lo) / (hist.hi - hist.lo) * plot.width();
+    let norm = mapping.norm(stats, 0, false);
+    for (v, colour) in [(norm.lo(), Color32::from_rgb(255, 176, 46)), (norm.hi(), Color32::from_rgb(255, 176, 46))] {
+        let x = to_x(v);
+        if x >= rect.left() && x <= rect.right() {
+            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, colour));
+        }
+    }
+    ui.horizontal(|ui| {
+        ui.small(format_value(hist.lo));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.small(format_value(hist.hi)));
+    });
+    let outside = hist.below + hist.above;
+    let mut note = if codes { "Codes".to_string() } else { "Values".to_string() };
+    note += " in a sample of the weights; orange lines mark the colour scale at one weight per pixel.";
+    if outside > 0 {
+        note += &format!(" {outside} sampled values lie outside the plotted range.");
+    }
+    ui.add(egui::Label::new(RichText::new(note).weak().small()).wrap());
+}

@@ -1,0 +1,672 @@
+//! The zoomable canvas: picks the tiles to show, turns them into textures and paints them.
+
+use super::Doc;
+use egui::{
+    Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, TextureId, Vec2, pos2, vec2,
+};
+use llm_microscope::camera::Camera;
+use llm_microscope::decode::{DecodeKind, decode_range};
+use llm_microscope::layout::Rect64;
+use llm_microscope::mapping::{Display, Mapping, Scope};
+use llm_microscope::pyramid::{Geom, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, ViewMode};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+/// Canvas options that are saved between sessions.
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct ViewSettings {
+    pub labels: bool,
+    pub outlines: bool,
+    pub values: bool,
+    pub minimap: bool,
+}
+
+impl Default for ViewSettings {
+    fn default() -> Self {
+        Self { labels: true, outlines: true, values: true, minimap: true }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct TexKey {
+    tensor: u32,
+    display: Display,
+    level: u8,
+    tx: u32,
+    ty: u32,
+}
+
+/// Identity of everything a texture was rendered from; a change means it must be redrawn.
+#[derive(Clone, Copy, PartialEq)]
+struct Signature {
+    tiles: [usize; 3],
+    stats: usize,
+    mapping_gen: u64,
+}
+
+struct TexEntry {
+    handle: TextureHandle,
+    signature: Signature,
+    preview: bool,
+    last_used: u64,
+}
+
+/// What is under the pointer.
+#[derive(Clone, Debug)]
+pub struct Hover {
+    pub tensor: u32,
+    pub row: u64,
+    pub col: u64,
+    /// Flattened index of the weight, `None` over the padding of a folded vector.
+    pub index: Option<u64>,
+    pub value: Option<f32>,
+    pub code: Option<f32>,
+}
+
+/// Counters from the last frame, for the status bar and for automated screenshots.
+#[derive(Clone, Copy, Default)]
+pub struct FrameInfo {
+    pub missing_tiles: usize,
+    pub preview_tiles: usize,
+    pub drawn_tiles: usize,
+    pub pending_uploads: bool,
+}
+
+pub struct Canvas {
+    pub camera: Camera,
+    pub hover: Option<Hover>,
+    pub info: FrameInfo,
+    /// The canvas area in screen points during the last frame.
+    pub rect: Rect,
+    /// Set to fit the whole model on the next frame.
+    pub fit_all: bool,
+    /// Set to fit one tensor on the next frame.
+    pub fit_tensor: Option<u32>,
+    textures: HashMap<TexKey, TexEntry>,
+    frame: u64,
+}
+
+const BACKGROUND: Color32 = Color32::from_rgb(14, 15, 17);
+const TENSOR_BACK: Color32 = Color32::from_rgb(30, 32, 36);
+const OUTLINE: Color32 = Color32::from_rgb(70, 76, 86);
+const OUTLINE_HOVER: Color32 = Color32::from_rgb(150, 160, 175);
+const ACCENT: Color32 = Color32::from_rgb(255, 176, 46);
+/// Textures created per frame at most, to keep panning smooth.
+const UPLOADS_PER_FRAME: u32 = 48;
+/// Zoom from which the value of each weight is written in its cell.
+const VALUE_TEXT_ZOOM: f64 = 56.0;
+
+impl Default for Canvas {
+    fn default() -> Self {
+        Self {
+            camera: Camera::default(),
+            hover: None,
+            info: FrameInfo::default(),
+            rect: Rect::NOTHING,
+            fit_all: true,
+            fit_tensor: None,
+            textures: HashMap::new(),
+            frame: 0,
+        }
+    }
+}
+
+fn views_for(display: Display, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
+    let meta = &doc.model.tensors[tensor as usize];
+    let v = |mode| View { tensor, mode };
+    match display {
+        Display::RgbTriples if meta.cols >= 3 => ([v(ViewMode::Rgb(0)), v(ViewMode::Rgb(1)), v(ViewMode::Rgb(2))], 3),
+        Display::Codes if meta.dtype.is_quantized() => ([v(ViewMode::Codes); 3], 1),
+        _ => ([v(ViewMode::Scalar); 3], 1),
+    }
+}
+
+pub fn format_value(v: f32) -> String {
+    let a = v.abs();
+    if v == 0.0 {
+        "0".into()
+    } else if !v.is_finite() {
+        format!("{v}")
+    } else if !(1e-3..1e4).contains(&a) {
+        format!("{v:.2e}")
+    } else if a >= 100.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.4}")
+    }
+}
+
+impl Canvas {
+    pub fn clear(&mut self) {
+        self.textures.clear();
+        self.hover = None;
+        self.fit_all = true;
+        self.fit_tensor = None;
+    }
+
+    fn min_zoom(&self, doc: &Doc) -> f64 {
+        Camera::fit_zoom(&doc.layout.bounds, self.rect.width() as f64, self.rect.height() as f64) * 0.5
+    }
+
+    pub fn zoom_by(&mut self, doc: &Doc, factor: f64) {
+        let min = self.min_zoom(doc);
+        self.camera.zoom_at(0.0, 0.0, factor, min);
+    }
+
+    fn world_rect_to_screen(&self, r: &Rect64) -> Rect {
+        let c = self.rect.center();
+        let (x0, y0) = self.camera.to_screen(r.x, r.y);
+        let (x1, y1) = self.camera.to_screen(r.right(), r.bottom());
+        Rect::from_min_max(pos2(c.x + x0 as f32, c.y + y0 as f32), pos2(c.x + x1 as f32, c.y + y1 as f32))
+    }
+
+    fn screen_to_world(&self, p: Pos2) -> (f64, f64) {
+        let c = self.rect.center();
+        self.camera.to_world((p.x - c.x) as f64, (p.y - c.y) as f64)
+    }
+
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        doc: &Doc,
+        mapping: &Mapping,
+        mapping_gen: u64,
+        settings: &ViewSettings,
+        selected: &mut Option<u32>,
+    ) {
+        self.frame += 1;
+        let rect = ui.available_rect_before_wrap();
+        self.rect = rect;
+        let response = ui.allocate_rect(rect, Sense::click_and_drag());
+        let painter = ui.painter_at(rect);
+        painter.rect_filled(rect, 0.0, BACKGROUND);
+        let (vw, vh) = (rect.width() as f64, rect.height() as f64);
+
+        if let Some(t) = self.fit_tensor.take()
+            && let Some(r) = doc.layout.rects.get(t as usize).copied().flatten()
+        {
+            self.camera.fit(&r, vw, vh);
+            self.fit_all = false;
+        }
+        if self.fit_all && vw > 1.0 && vh > 1.0 {
+            self.camera.fit(&doc.layout.bounds, vw, vh);
+            self.fit_all = false;
+        }
+
+        // ---- input -------------------------------------------------------------------------
+        let min_zoom = self.min_zoom(doc);
+        if response.dragged() {
+            let d = response.drag_delta();
+            self.camera.pan_pixels(d.x as f64, d.y as f64);
+        }
+        if response.hovered() {
+            let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
+            let factor = pinch as f64 * (scroll.y as f64 * 0.0045).exp();
+            if factor != 1.0 {
+                let anchor = response.hover_pos().unwrap_or(rect.center()) - rect.center();
+                self.camera.zoom_at(anchor.x as f64, anchor.y as f64, factor, min_zoom);
+            }
+            if scroll.x != 0.0 {
+                self.camera.pan_pixels(scroll.x as f64, 0.0);
+            }
+        }
+
+        // ---- hover ---------------------------------------------------------------------------
+        self.hover = None;
+        if let Some(p) = response.hover_pos() {
+            let (wx, wy) = self.screen_to_world(p);
+            if let Some((t, row, col)) = doc.layout.hit(wx, wy) {
+                let meta = &doc.model.tensors[t as usize];
+                let index = Some(row * meta.cols + col).filter(|&i| i < meta.count);
+                let read = |kind| {
+                    let bytes = doc.model.tensor_bytes(meta).ok()?;
+                    let mut out = [0f32; 1];
+                    decode_range(bytes, meta.dtype, kind, index?, &mut out).ok()?;
+                    Some(out[0])
+                };
+                let value = if meta.drawable() { read(DecodeKind::Values) } else { None };
+                let code = if meta.dtype.is_quantized() { read(DecodeKind::Codes) } else { None };
+                self.hover = Some(Hover { tensor: t, row, col, index, value, code });
+            }
+        }
+        if response.clicked() {
+            *selected = self.hover.as_ref().map(|h| h.tensor);
+        }
+        if response.double_clicked() {
+            match self.hover.as_ref() {
+                Some(h) => self.fit_tensor = Some(h.tensor),
+                None => self.fit_all = true,
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // ---- tiles ---------------------------------------------------------------------------
+        let visible = self.camera.visible(vw, vh);
+        let focus = response.hover_pos().unwrap_or(rect.center());
+        let mut wanted: Vec<(f32, TileKey)> = Vec::new();
+        let mut wanted_views: Vec<View> = Vec::new();
+        let mut budget = UPLOADS_PER_FRAME;
+        let mut info = FrameInfo::default();
+        let ctx = ui.ctx().clone();
+        let mut labels: Vec<(u32, Rect)> = Vec::new();
+
+        for group in &doc.layout.groups {
+            if !group.rect.intersects(&visible) {
+                continue;
+            }
+            for &tensor in &group.tensors {
+                let Some(wr) = doc.layout.rects[tensor as usize] else { continue };
+                if !wr.intersects(&visible) {
+                    continue;
+                }
+                let meta = &doc.model.tensors[tensor as usize];
+                let sr = self.world_rect_to_screen(&wr);
+                if sr.width() < 0.4 && sr.height() < 0.4 {
+                    continue;
+                }
+                let bands = &doc.layout.bands[tensor as usize];
+                for band in bands {
+                    painter.rect_filled(self.world_rect_to_screen(&band.rect), 0.0, TENSOR_BACK);
+                }
+                labels.push((tensor, sr));
+                if !meta.drawable() {
+                    paint_unsupported(&painter, sr, &meta.dtype.name());
+                    continue;
+                }
+
+                let (views, nviews) = views_for(mapping.display, tensor, doc);
+                let views = &views[..nviews];
+                let geom = Geom::new(meta, views[0].mode);
+                if geom.is_empty() {
+                    continue;
+                }
+                let kind = geom.kind;
+                let stats: Option<Arc<TensorStats>> = match mapping.scope {
+                    Scope::Tensor => doc.store.stats(tensor, kind),
+                    Scope::Model => doc.pooled_stats(kind),
+                };
+
+                // The level whose texels are between half a pixel and one pixel on screen.
+                let level = ((1.0 / self.camera.zoom).log2().floor().max(0.0) as u8).min(geom.max_level());
+                if level >= STORED_LEVEL {
+                    wanted_views.extend_from_slice(views);
+                }
+                let texel_w = (geom.stride << level) as f64;
+                let texel_h = (1u64 << level) as f64;
+                let tile_w = texel_w * TILE as f64;
+                let tile_h = texel_h * TILE as f64;
+                let (nx, ny) = geom.tiles(level);
+                for band in bands {
+                    let wr = band.rect;
+                    if !wr.intersects(&visible) {
+                        continue;
+                    }
+                    // A band shows rows `row0 ..` of the tensor; tiles are clipped to it.
+                    let painter = painter.with_clip_rect(self.world_rect_to_screen(&wr).intersect(rect));
+                    let origin_y = wr.y - band.row0 as f64;
+                    let top = visible.y.max(wr.y) - origin_y;
+                    let bottom = visible.bottom().min(wr.bottom()) - origin_y;
+                    let tx0 = (((visible.x - wr.x) / tile_w).floor().max(0.0) as u32).min(nx.saturating_sub(1));
+                    let ty0 = ((top / tile_h).floor().max(0.0) as u32).min(ny.saturating_sub(1));
+                    let tx1 = (((visible.right() - wr.x) / tile_w).ceil().max(1.0) as u32).min(nx);
+                    let ty1 = ((bottom / tile_h).ceil().max(1.0) as u32).min(ny);
+
+                    for ty in ty0..ty1 {
+                        for tx in tx0..tx1 {
+                            let Some((w, h)) = geom.tile_size(level, tx, ty) else { continue };
+                            let world = Rect64 {
+                                x: wr.x + tx as f64 * tile_w,
+                                y: origin_y + ty as f64 * tile_h,
+                                w: w as f64 * texel_w,
+                                h: h as f64 * texel_h,
+                            };
+                            let screen = self.world_rect_to_screen(&world);
+                            let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            let mut drawn = false;
+                            if let Some(stats) = &stats
+                                && let Some((id, preview)) = self.texture(
+                                    &ctx,
+                                    doc,
+                                    mapping,
+                                    mapping_gen,
+                                    stats,
+                                    views,
+                                    level,
+                                    tx,
+                                    ty,
+                                    &mut budget,
+                                )
+                            {
+                                painter.image(id, screen, full_uv, Color32::WHITE);
+                                info.drawn_tiles += 1;
+                                info.preview_tiles += preview as usize;
+                                drawn = true;
+                            }
+                            let have_all =
+                                views.iter().all(|&view| doc.store.get(TileKey { view, level, tx, ty }).is_some());
+                            if !have_all {
+                                let failed =
+                                    views.iter().any(|&view| doc.store.failed(TileKey { view, level, tx, ty }));
+                                if !failed {
+                                    info.missing_tiles += 1;
+                                    let dist = (screen.center() - focus).length();
+                                    for &view in views {
+                                        wanted.push((dist, TileKey { view, level, tx, ty }));
+                                    }
+                                }
+                            }
+                            if drawn {
+                                continue;
+                            }
+                            // Stand in a coarser tile, stretched, until the right one is ready.
+                            if let Some(stats) = &stats {
+                                for up in 1..=(geom.max_level() - level) {
+                                    let l = level + up;
+                                    let (ax, ay) = (tx >> up, ty >> up);
+                                    let Some((aw, ah)) = geom.tile_size(l, ax, ay) else { break };
+                                    let Some((id, _)) = self.texture(
+                                        &ctx,
+                                        doc,
+                                        mapping,
+                                        mapping_gen,
+                                        stats,
+                                        views,
+                                        l,
+                                        ax,
+                                        ay,
+                                        &mut budget,
+                                    ) else {
+                                        continue;
+                                    };
+                                    // Part of the ancestor covered by this tile, in its texels.
+                                    let scale = (1u64 << up) as f32;
+                                    let u0 = (tx as f32 * TILE as f32 / scale - ax as f32 * TILE as f32) / aw as f32;
+                                    let v0 = (ty as f32 * TILE as f32 / scale - ay as f32 * TILE as f32) / ah as f32;
+                                    let u1 = u0 + w as f32 / scale / aw as f32;
+                                    let v1 = v0 + h as f32 / scale / ah as f32;
+                                    let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1.min(1.0), v1.min(1.0)));
+                                    painter.image(id, screen, uv, Color32::WHITE);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if settings.values
+                        && self.camera.zoom >= VALUE_TEXT_ZOOM
+                        && mapping.display != Display::RgbTriples
+                        && let Some(stats) = &stats
+                    {
+                        self.paint_values(&painter, doc, mapping, stats, views[0], &wr, band.row0, &visible);
+                    }
+                }
+            }
+        }
+
+        wanted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        info.pending_uploads = budget == 0;
+        if info.pending_uploads {
+            ctx.request_repaint();
+        }
+        doc.store.set_wanted(wanted.into_iter().map(|(_, k)| k).collect(), wanted_views);
+        self.info = info;
+
+        // Forget textures that have not been drawn for a while.
+        let frame = self.frame;
+        if self.textures.len() > 256 {
+            self.textures.retain(|_, e| frame - e.last_used < 240);
+        }
+
+        // ---- decorations -------------------------------------------------------------------
+        let hovered = self.hover.as_ref().map(|h| h.tensor);
+        for &(tensor, sr) in &labels {
+            let is_sel = *selected == Some(tensor);
+            let is_hover = hovered == Some(tensor);
+            if is_sel {
+                painter.rect_stroke(sr.expand(1.5), 0.0, Stroke::new(2.0, ACCENT), StrokeKind::Outside);
+            } else if settings.outlines && (is_hover || sr.width().max(sr.height()) > 12.0) {
+                let colour = if is_hover { OUTLINE_HOVER } else { OUTLINE };
+                painter.rect_stroke(sr, 0.0, Stroke::new(1.0, colour), StrokeKind::Outside);
+            }
+            if settings.labels && sr.width() > 150.0 && sr.height() > 28.0 {
+                let meta = &doc.model.tensors[tensor as usize];
+                // Keep the label on screen while its tensor is.
+                let anchor = pos2(sr.left().max(rect.left()) + 5.0, sr.top().max(rect.top()) + 4.0);
+                let text = format!("{}  ·  {}  ·  {}", meta.name, meta.shape_string(), meta.dtype.name());
+                let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::from_gray(235));
+                if galley.size().x + 12.0 < sr.right().min(rect.right()) - anchor.x {
+                    let bg = Rect::from_min_size(anchor - vec2(3.0, 2.0), galley.size() + vec2(6.0, 4.0));
+                    painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
+                    painter.galley(anchor, galley, Color32::WHITE);
+                }
+            }
+        }
+        if settings.labels {
+            for group in &doc.layout.groups {
+                if !group.rect.intersects(&visible) {
+                    continue;
+                }
+                let sr = self.world_rect_to_screen(&group.rect);
+                // Only while the tensors inside are too small to carry their own labels.
+                if sr.width() > 46.0 && sr.width() < 900.0 {
+                    painter.text(
+                        pos2(sr.center().x, sr.top() - 3.0),
+                        Align2::CENTER_BOTTOM,
+                        &group.label,
+                        FontId::proportional(11.0),
+                        Color32::from_gray(150),
+                    );
+                }
+            }
+        }
+
+        if settings.minimap {
+            self.minimap(ui, doc, rect, &visible);
+        }
+    }
+
+    /// Returns the texture for a tile, creating or refreshing it if the tile data is in memory.
+    /// A stale texture is returned when the data is gone or the upload budget is spent.
+    #[allow(clippy::too_many_arguments)]
+    fn texture(
+        &mut self,
+        ctx: &egui::Context,
+        doc: &Doc,
+        mapping: &Mapping,
+        mapping_gen: u64,
+        stats: &Arc<TensorStats>,
+        views: &[View],
+        level: u8,
+        tx: u32,
+        ty: u32,
+        budget: &mut u32,
+    ) -> Option<(TextureId, bool)> {
+        let key = TexKey { tensor: views[0].tensor, display: mapping.display, level, tx, ty };
+        let frame = self.frame;
+        let mut tiles: [Option<Arc<Tile>>; 3] = [None, None, None];
+        for (slot, &view) in tiles.iter_mut().zip(views) {
+            *slot = doc.store.get(TileKey { view, level, tx, ty });
+        }
+        let complete = tiles[..views.len()].iter().all(Option::is_some);
+        let stale = |textures: &mut HashMap<TexKey, TexEntry>| {
+            textures.get_mut(&key).map(|e| {
+                e.last_used = frame;
+                (e.handle.id(), e.preview)
+            })
+        };
+        if !complete {
+            return stale(&mut self.textures);
+        }
+        let ptr = |t: &Option<Arc<Tile>>| t.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+        let signature = Signature {
+            tiles: [ptr(&tiles[0]), ptr(&tiles[1]), ptr(&tiles[2])],
+            stats: Arc::as_ptr(stats) as usize,
+            mapping_gen,
+        };
+        if let Some(e) = self.textures.get_mut(&key)
+            && e.signature == signature
+        {
+            e.last_used = frame;
+            return Some((e.handle.id(), e.preview));
+        }
+        if *budget == 0 {
+            return stale(&mut self.textures);
+        }
+        *budget -= 1;
+
+        let first = tiles[0].as_ref().unwrap();
+        let norm = mapping.norm(stats, level, first.preview);
+        let pixels = if views.len() == 3 {
+            mapping.render_rgb(norm, [first, tiles[1].as_ref().unwrap(), tiles[2].as_ref().unwrap()])
+        } else {
+            mapping.render(norm, first)
+        };
+        let image = egui::ColorImage::from_rgba_premultiplied([first.w as usize, first.h as usize], &pixels);
+        let options = egui::TextureOptions {
+            magnification: egui::TextureFilter::Nearest,
+            minification: egui::TextureFilter::Linear,
+            ..Default::default()
+        };
+        let preview = first.preview;
+        let id = match self.textures.get_mut(&key) {
+            Some(e) => {
+                e.handle.set(image, options);
+                e.signature = signature;
+                e.preview = preview;
+                e.last_used = frame;
+                e.handle.id()
+            }
+            None => {
+                let handle = ctx.load_texture("tile", image, options);
+                let id = handle.id();
+                self.textures.insert(key, TexEntry { handle, signature, preview, last_used: frame });
+                id
+            }
+        };
+        Some((id, preview))
+    }
+
+    /// Writes each weight's value in its cell. Only called at high zoom.
+    #[allow(clippy::too_many_arguments)]
+    fn paint_values(
+        &self,
+        painter: &egui::Painter,
+        doc: &Doc,
+        mapping: &Mapping,
+        stats: &TensorStats,
+        view: View,
+        wr: &Rect64,
+        row0: u64,
+        visible: &Rect64,
+    ) {
+        let meta = &doc.model.tensors[view.tensor as usize];
+        let norm = mapping.norm(stats, 0, false);
+        let c0 = ((visible.x - wr.x).floor().max(0.0)) as u64;
+        let r0 = row0 + ((visible.y - wr.y).floor().max(0.0)) as u64;
+        let c1 = (((visible.right() - wr.x).ceil().max(0.0)) as u64).min(meta.cols);
+        let r1 = row0 + (((visible.bottom() - wr.y).ceil().max(0.0)) as u64).min(wr.h as u64);
+        let r1 = r1.min(meta.rows);
+        if (c1.saturating_sub(c0)) * (r1.saturating_sub(r0)) > 4000 {
+            return;
+        }
+        let size = (self.camera.zoom as f32 * 0.2).clamp(10.0, 15.0);
+        let codes = view.mode == ViewMode::Codes;
+        for r in r0..r1 {
+            for c in c0..c1 {
+                let key = TileKey { view, level: 0, tx: (c / TILE as u64) as u32, ty: (r / TILE as u64) as u32 };
+                let Some(tile) = doc.store.get(key) else { continue };
+                let t = tile.texel((c % TILE as u64) as u32, (r % TILE as u64) as u32);
+                if t.n == 0 && t.flags == 0 {
+                    continue;
+                }
+                let text = if t.n == 0 {
+                    if t.flags & 1 != 0 { "NaN".to_string() } else { "Inf".to_string() }
+                } else if codes {
+                    format!("{}", t.mean)
+                } else {
+                    format_value(t.mean)
+                };
+                let cell = self.world_rect_to_screen(&Rect64 {
+                    x: wr.x + c as f64,
+                    y: wr.y + (r - row0) as f64,
+                    w: 1.0,
+                    h: 1.0,
+                });
+                // Dark text on light cells and the reverse, judged from the colour drawn.
+                let [cr, cg, cb] =
+                    llm_microscope::mapping::lut(mapping.colormap)[(mapping.unit(norm, t.mean) * 255.0) as usize];
+                let luminance = 0.299 * cr as f32 + 0.587 * cg as f32 + 0.114 * cb as f32;
+                let colour = if t.n == 0 || luminance > 140.0 { Color32::BLACK } else { Color32::WHITE };
+                painter.text(cell.center(), Align2::CENTER_CENTER, text, FontId::monospace(size), colour);
+            }
+        }
+    }
+
+    fn minimap(&mut self, ui: &mut egui::Ui, doc: &Doc, canvas: Rect, visible: &Rect64) {
+        let b = doc.layout.bounds;
+        if b.w <= 0.0 || b.h <= 0.0 {
+            return;
+        }
+        let max = vec2(210.0, 150.0);
+        let scale = (max.x as f64 / b.w).min(max.y as f64 / b.h);
+        let size = vec2((b.w * scale) as f32, (b.h * scale) as f32);
+        let frame = Rect::from_min_size(canvas.right_bottom() - size - Vec2::splat(18.0), size).expand(6.0);
+        if frame.width() > canvas.width() * 0.5 || frame.height() > canvas.height() * 0.5 {
+            return;
+        }
+        let origin = frame.min + Vec2::splat(6.0);
+        let to_mini =
+            |x: f64, y: f64| pos2(origin.x + ((x - b.x) * scale) as f32, origin.y + ((y - b.y) * scale) as f32);
+        let response = ui.interact(frame, ui.scope_id().with("minimap"), Sense::click_and_drag());
+        let painter = ui.painter_at(frame);
+        painter.rect_filled(frame, 4.0, Color32::from_rgba_unmultiplied(20, 22, 26, 235));
+        painter.rect_stroke(frame, 4.0, Stroke::new(1.0, OUTLINE), StrokeKind::Inside);
+        for g in &doc.layout.groups {
+            for &t in &g.tensors {
+                for band in &doc.layout.bands[t as usize] {
+                    let r = band.rect;
+                    let mr = Rect::from_min_max(to_mini(r.x, r.y), to_mini(r.right(), r.bottom()));
+                    if mr.width() < 0.3 && mr.height() < 0.3 {
+                        continue;
+                    }
+                    painter.rect_filled(mr, 0.0, Color32::from_gray(120));
+                }
+            }
+        }
+        let view = Rect::from_min_max(to_mini(visible.x, visible.y), to_mini(visible.right(), visible.bottom()));
+        let view = if view.width() < 4.0 || view.height() < 4.0 {
+            Rect::from_center_size(view.center(), view.size().max(Vec2::splat(4.0)))
+        } else {
+            view
+        };
+        painter.rect_stroke(view.intersect(frame), 0.0, Stroke::new(1.5, ACCENT), StrokeKind::Middle);
+        if let Some(p) = response.interact_pointer_pos() {
+            self.camera.cx = b.x + ((p.x - origin.x) as f64 / scale).clamp(0.0, b.w);
+            self.camera.cy = b.y + ((p.y - origin.y) as f64 / scale).clamp(0.0, b.h);
+            ui.ctx().request_repaint();
+        }
+    }
+}
+
+fn paint_unsupported(painter: &egui::Painter, sr: Rect, dtype: &str) {
+    let p = painter.with_clip_rect(sr.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(1.0, Color32::from_gray(58));
+    let clip = p.clip_rect();
+    let step = 14.0;
+    // Diagonal hatching, only across the part that is on screen.
+    let mut x = clip.left() - clip.height() - ((clip.left() - sr.left()) % step);
+    while x < clip.right() {
+        p.line_segment([pos2(x, clip.bottom()), pos2(x + clip.height(), clip.top())], stroke);
+        x += step;
+    }
+    if sr.width() > 120.0 && sr.height() > 30.0 {
+        p.text(
+            sr.intersect(clip).center(),
+            Align2::CENTER_CENTER,
+            format!("{dtype}: not supported"),
+            FontId::proportional(12.0),
+            Color32::from_gray(150),
+        );
+    }
+}

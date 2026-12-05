@@ -1,0 +1,45 @@
+[package]
+name = "llm-microscope"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+anyhow = "1.0.105"
+blake3 = "1.8.9"
+bytemuck = "1.25.2"
+crossbeam-channel = "0.5.17"
+directories = "6.0.0"
+eframe = { version = "0.38.0", default-features = false, features = ["wgpu", "default_fonts", "persistence"] }
+egui = "0.38.0"
+env_logger = "0.11.12"
+half = "2.7.1"
+image = { version = "0.25.10", default-features = false, features = ["png"] }
+log = "0.4.35"
+lru = "0.19.2"
+memmap2 = "0.9.12"
+rayon = "1.12.0"
+rfd = "0.18.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+
+[dev-dependencies]
+proptest = "1.12.0"
+tempfile = "3.27.0"
+
+[lib]
+name = "llm_microscope"
+path = "src/lib.rs"
+
+[[bin]]
+name = "llm-microscope"
+path = "src/main.rs"
+
+# Decoding and tile building are far too slow without optimisation, even while developing.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+lto = "thin"

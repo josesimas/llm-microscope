@@ -1,0 +1,65 @@
+// No console window in release builds on Windows.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+
+use std::path::PathBuf;
+
+const USAGE: &str = "\
+Usage: llm-microscope [FILE] [options]
+
+  FILE                 a .safetensors or .gguf file to open
+  --sample             open a small synthetic model
+  --screenshot PNG     save a picture of the window once loaded, then quit
+  --select TEXT        fit the first tensor whose name contains TEXT
+  --zoom N             screen pixels per weight (with --screenshot)
+  --display MODE       values | rgb | codes
+  --aggregate MODE     mean | rms | maxabs | min | max | range
+  --colormap NAME      grey | bluered | viridis | inferno
+  --wait-build         with --screenshot: wait until all zoom levels are built
+";
+
+fn parse_args() -> Result<app::Options, String> {
+    let mut o = app::Options::default();
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut value = |name: &str| args.next().ok_or_else(|| format!("{name} needs a value"));
+        match a.as_str() {
+            "--sample" => o.sample = true,
+            "--screenshot" => o.screenshot = Some(PathBuf::from(value("--screenshot")?)),
+            "--select" => o.select = Some(value("--select")?),
+            "--zoom" => o.zoom = Some(value("--zoom")?.parse().map_err(|_| "--zoom needs a number".to_string())?),
+            "--display" => o.display = Some(value("--display")?),
+            "--aggregate" => o.aggregate = Some(value("--aggregate")?),
+            "--colormap" => o.colormap = Some(value("--colormap")?),
+            "--wait-build" => o.wait_build = true,
+            "-h" | "--help" => return Err(String::new()),
+            other if other.starts_with("--") => return Err(format!("unknown option {other}")),
+            path => o.path = Some(PathBuf::from(path)),
+        }
+    }
+    Ok(o)
+}
+
+fn main() -> eframe::Result {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let options = match parse_args() {
+        Ok(o) => o,
+        Err(message) => {
+            if !message.is_empty() {
+                eprintln!("{message}\n");
+            }
+            eprint!("{USAGE}");
+            std::process::exit(if message.is_empty() { 0 } else { 2 });
+        }
+    };
+    let native = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("LLM Microscope")
+            .with_inner_size([1400.0, 900.0])
+            .with_min_inner_size([640.0, 420.0])
+            .with_drag_and_drop(true),
+        ..Default::default()
+    };
+    eframe::run_native("llm-microscope", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, options)))))
+}

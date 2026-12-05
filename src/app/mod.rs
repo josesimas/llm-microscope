@@ -1,0 +1,432 @@
+//! The application window: menu, panels, canvas and the glue between them.
+
+mod canvas;
+mod panels;
+
+use canvas::{Canvas, ViewSettings};
+use llm_microscope::decode::DecodeKind;
+use llm_microscope::layout::{self, Layout};
+use llm_microscope::mapping::{self, Colormap, Display, Mapping};
+use llm_microscope::pyramid::{Aggregate, TensorStats, TileStore};
+use llm_microscope::source::Model;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+/// Model-wide statistics with the progress signature they were computed at.
+type Pooled = (u64, Option<Arc<TensorStats>>);
+
+/// An opened model with everything derived from it.
+pub struct Doc {
+    pub model: Arc<Model>,
+    pub store: TileStore,
+    pub layout: Layout,
+    pub path: PathBuf,
+    opened: Instant,
+    /// Model-wide statistics, recomputed when more tensors have reported theirs.
+    pooled: Mutex<HashMap<DecodeKind, Pooled>>,
+}
+
+impl Doc {
+    fn open(path: &Path, cache_root: &Path, ctx: &egui::Context, background: bool) -> anyhow::Result<Self> {
+        let model = Arc::new(Model::open(path)?);
+        let layout = layout::layout(&model);
+        let ctx = ctx.clone();
+        let store = TileStore::new(model.clone(), cache_root.to_owned(), Box::new(move || ctx.request_repaint()));
+        store.set_background(background);
+        Ok(Self {
+            model,
+            store,
+            layout,
+            path: path.to_owned(),
+            opened: Instant::now(),
+            pooled: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Statistics of all tensors together, for the model-wide colour scale.
+    pub fn pooled_stats(&self, kind: DecodeKind) -> Option<Arc<TensorStats>> {
+        let p = self.store.progress();
+        let signature = p.stats_done + p.built * 1_000_003;
+        let mut cache = self.pooled.lock().unwrap();
+        if let Some((sig, stats)) = cache.get(&kind)
+            && *sig == signature
+        {
+            return stats.clone();
+        }
+        let parts: Vec<(u64, Arc<TensorStats>)> = self
+            .model
+            .tensors
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.drawable() && (kind == DecodeKind::Values || t.dtype.is_quantized()))
+            .filter_map(|(i, t)| Some((t.count, self.store.stats(i as u32, kind)?)))
+            .collect();
+        let stats = if parts.is_empty() {
+            None
+        } else {
+            let refs: Vec<(u64, &TensorStats)> = parts.iter().map(|(n, s)| (*n, s.as_ref())).collect();
+            Some(Arc::new(mapping::pool(&refs)))
+        };
+        cache.insert(kind, (signature, stats.clone()));
+        stats
+    }
+}
+
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Settings {
+    mapping: Mapping,
+    view: ViewSettings,
+    recent: Vec<String>,
+    background_build: Option<bool>,
+}
+
+/// Command-line options.
+#[derive(Default)]
+pub struct Options {
+    pub path: Option<PathBuf>,
+    pub sample: bool,
+    /// Save a picture of the window to this file once everything has loaded, then quit.
+    pub screenshot: Option<PathBuf>,
+    /// Fit the first tensor whose name contains this text.
+    pub select: Option<String>,
+    pub zoom: Option<f64>,
+    pub display: Option<String>,
+    pub aggregate: Option<String>,
+    pub colormap: Option<String>,
+    /// With `screenshot`: wait until every tensor's zoom levels are built.
+    pub wait_build: bool,
+}
+
+struct Shot {
+    path: PathBuf,
+    quiet_frames: u32,
+    requested: bool,
+    done: Arc<AtomicBool>,
+}
+
+pub struct App {
+    doc: Option<Doc>,
+    canvas: Canvas,
+    settings: Settings,
+    last_mapping: Mapping,
+    mapping_gen: u64,
+    selected: Option<u32>,
+    search: String,
+    error: Option<String>,
+    cache_root: PathBuf,
+    cache_size: Option<u64>,
+    options: Options,
+    shot: Option<Shot>,
+    export_requested: bool,
+    export_result: Arc<Mutex<Option<String>>>,
+}
+
+const SETTINGS_KEY: &str = "settings";
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, mut options: Options) -> Self {
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        let mut settings: Settings = cc.storage.and_then(|s| eframe::get_value(s, SETTINGS_KEY)).unwrap_or_default();
+        let cache_root = directories::ProjectDirs::from("", "", "llm-microscope")
+            .map(|d| d.cache_dir().join("pyramids"))
+            .unwrap_or_else(|| std::env::temp_dir().join("llm-microscope-cache"));
+
+        let scripted = options.screenshot.is_some();
+        if scripted {
+            // Scripted runs start from defaults so that their pictures are reproducible.
+            settings.mapping = Mapping::default();
+            settings.view = ViewSettings::default();
+        }
+        if let Some(d) = &options.display {
+            settings.mapping.display = match d.as_str() {
+                "rgb" => Display::RgbTriples,
+                "codes" => Display::Codes,
+                _ => Display::Values,
+            };
+        }
+        if let Some(a) = &options.aggregate {
+            settings.mapping.aggregate = match a.as_str() {
+                "rms" => Aggregate::Rms,
+                "maxabs" => Aggregate::MaxAbs,
+                "min" => Aggregate::Min,
+                "max" => Aggregate::Max,
+                "range" => Aggregate::Range,
+                _ => Aggregate::Mean,
+            };
+        }
+        if let Some(c) = &options.colormap {
+            settings.mapping.colormap = match c.as_str() {
+                "bluered" => Colormap::BlueRed,
+                "viridis" => Colormap::Viridis,
+                "inferno" => Colormap::Inferno,
+                _ => Colormap::Grey,
+            };
+        }
+        let shot = options.screenshot.take().map(|path| Shot {
+            path,
+            quiet_frames: 0,
+            requested: false,
+            done: Arc::new(AtomicBool::new(false)),
+        });
+
+        let mut app = Self {
+            doc: None,
+            canvas: Canvas::default(),
+            last_mapping: settings.mapping,
+            settings,
+            mapping_gen: 0,
+            selected: None,
+            search: String::new(),
+            error: None,
+            cache_root,
+            cache_size: None,
+            options,
+            shot,
+            export_requested: false,
+            export_result: Arc::new(Mutex::new(None)),
+        };
+        if app.options.sample {
+            app.open_sample(&cc.egui_ctx);
+        } else if let Some(p) = app.options.path.clone() {
+            app.open(&p, &cc.egui_ctx);
+        }
+        app
+    }
+
+    fn open(&mut self, path: &Path, ctx: &egui::Context) {
+        let background = self.settings.background_build.unwrap_or(true);
+        // Drop the old model first so that its worker threads stop.
+        self.doc = None;
+        self.canvas.clear();
+        self.selected = None;
+        match Doc::open(path, &self.cache_root, ctx, background) {
+            Ok(doc) => {
+                self.error = None;
+                let text = path.to_string_lossy().into_owned();
+                self.settings.recent.retain(|r| r != &text);
+                self.settings.recent.insert(0, text);
+                self.settings.recent.truncate(10);
+                if let Some(needle) = &self.options.select {
+                    let found = doc.model.tensors.iter().position(|t| t.name.contains(needle.as_str()));
+                    self.selected = found.map(|i| i as u32);
+                    self.canvas.fit_tensor = self.selected;
+                }
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                    "{} — LLM Microscope",
+                    doc.model.display_name()
+                )));
+                self.doc = Some(doc);
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+    }
+
+    fn open_sample(&mut self, ctx: &egui::Context) {
+        match llm_microscope::sample::write_to_temp() {
+            Ok(p) => self.open(&p, ctx),
+            Err(e) => self.error = Some(format!("cannot write the sample model: {e:#}")),
+        }
+    }
+
+    fn open_dialog(&mut self, ctx: &egui::Context) {
+        let picked = rfd::FileDialog::new()
+            .add_filter("Model weights", &["safetensors", "gguf"])
+            .add_filter("All files", &["*"])
+            .pick_file();
+        if let Some(p) = picked {
+            self.open(&p, ctx);
+        }
+    }
+
+    fn clear_cache(&mut self, ctx: &egui::Context) {
+        // Cache files of the open model are in use; close it, clear, and open it again.
+        let reopen = self.doc.take().map(|d| d.path);
+        self.canvas.clear();
+        if self.cache_root.exists()
+            && let Err(e) = std::fs::remove_dir_all(&self.cache_root)
+        {
+            self.error = Some(format!("could not remove all cache files: {e}"));
+        }
+        self.cache_size = None;
+        if let Some(p) = reopen {
+            self.open(&p, ctx);
+        }
+    }
+
+    fn keyboard(&mut self, ctx: &egui::Context) {
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        let Some(doc) = &self.doc else { return };
+        use egui::Key;
+        let (mut pan, mut zoom, mut fit, mut one, mut escape) = (egui::Vec2::ZERO, 1.0f64, false, false, false);
+        ctx.input(|i| {
+            let step = if i.modifiers.shift { 400.0 } else { 80.0 };
+            for (key, d) in [
+                (Key::ArrowLeft, egui::vec2(step, 0.0)),
+                (Key::ArrowRight, egui::vec2(-step, 0.0)),
+                (Key::ArrowUp, egui::vec2(0.0, step)),
+                (Key::ArrowDown, egui::vec2(0.0, -step)),
+            ] {
+                if i.key_pressed(key) {
+                    pan += d;
+                }
+            }
+            if i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals) {
+                zoom *= 1.5;
+            }
+            if i.key_pressed(Key::Minus) {
+                zoom /= 1.5;
+            }
+            fit = i.key_pressed(Key::F) || i.key_pressed(Key::Home);
+            one = i.key_pressed(Key::Num1);
+            escape = i.key_pressed(Key::Escape);
+        });
+        if pan != egui::Vec2::ZERO {
+            self.canvas.camera.pan_pixels(pan.x as f64, pan.y as f64);
+        }
+        if zoom != 1.0 {
+            self.canvas.zoom_by(doc, zoom);
+        }
+        if fit {
+            match self.selected {
+                Some(t) => self.canvas.fit_tensor = Some(t),
+                None => self.canvas.fit_all = true,
+            }
+        }
+        if one {
+            let factor = 1.0 / self.canvas.camera.zoom;
+            self.canvas.zoom_by(doc, factor);
+        }
+        if escape {
+            self.selected = None;
+        }
+    }
+
+    /// Drives `--screenshot`: waits until the view has settled, saves it and closes the window.
+    fn scripted_shot(&mut self, ctx: &egui::Context) {
+        let Some(shot) = &mut self.shot else { return };
+        if shot.done.load(Ordering::Relaxed) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
+        }
+        ctx.request_repaint();
+        if shot.requested {
+            return;
+        }
+        let Some(doc) = &self.doc else {
+            if self.error.is_some() {
+                eprintln!("error: {}", self.error.as_deref().unwrap_or(""));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            return;
+        };
+        if let Some(z) = self.options.zoom.take() {
+            if !self.canvas.fit_all && self.canvas.fit_tensor.is_none() {
+                self.canvas.camera.zoom = z;
+            } else {
+                self.options.zoom = Some(z);
+            }
+        }
+        let p = doc.store.progress();
+        let info = self.canvas.info;
+        let built = !self.options.wait_build || p.built >= p.total;
+        let settled = built
+            && info.missing_tiles == 0
+            && !info.pending_uploads
+            && info.preview_tiles == 0
+            && p.stats_done >= p.total;
+        shot.quiet_frames = if settled { shot.quiet_frames + 1 } else { 0 };
+        let timed_out = doc.opened.elapsed().as_secs() > if self.options.wait_build { 3600 } else { 90 };
+        if shot.quiet_frames >= 8 || timed_out {
+            shot.requested = true;
+            let (path, done) = (shot.path.clone(), shot.done.clone());
+            ctx.request_screenshot(move |image| {
+                if let Err(e) = save_png(&path, &image) {
+                    eprintln!("cannot save {}: {e:#}", path.display());
+                }
+                done.store(true, Ordering::Relaxed);
+            });
+        }
+    }
+
+    fn export_view(&mut self, ctx: &egui::Context) {
+        let Some(path) =
+            rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("weights.png").save_file()
+        else {
+            return;
+        };
+        let rect = self.canvas.rect;
+        let ppp = ctx.pixels_per_point();
+        let result = self.export_result.clone();
+        let ctx2 = ctx.clone();
+        ctx.request_screenshot(move |image| {
+            let region = image.region(&rect, Some(ppp));
+            let message = match save_png(&path, &region) {
+                Ok(()) => format!("Saved {}", path.display()),
+                Err(e) => format!("Could not save {}: {e:#}", path.display()),
+            };
+            *result.lock().unwrap() = Some(message);
+            ctx2.request_repaint();
+        });
+    }
+}
+
+fn save_png(path: &Path, image: &egui::ColorImage) -> anyhow::Result<()> {
+    let [w, h] = image.resolution();
+    let buffer = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec())
+        .ok_or_else(|| anyhow::anyhow!("screenshot has an unexpected size"))?;
+    buffer.save(path)?;
+    Ok(())
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+
+        let dropped: Option<PathBuf> = ctx
+            .input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()).filter(|p| !p.as_os_str().is_empty()));
+        if let Some(p) = dropped {
+            self.open(&p, &ctx);
+        }
+        self.keyboard(&ctx);
+        if self.settings.mapping != self.last_mapping {
+            self.last_mapping = self.settings.mapping;
+            self.mapping_gen += 1;
+        }
+        if self.export_requested {
+            self.export_requested = false;
+            self.export_view(&ctx);
+        }
+
+        egui::Panel::top("menu").show(ui, |ui| self.menu(ui));
+        egui::Panel::bottom("status").show(ui, |ui| self.status(ui));
+        if self.doc.is_some() {
+            egui::Panel::left("tensors").default_size(290.0).show(ui, |ui| self.tensor_list(ui));
+            egui::Panel::right("inspector").default_size(310.0).show(ui, |ui| self.inspector(ui));
+        }
+        egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
+            Some(doc) => self.canvas.show(
+                ui,
+                doc,
+                &self.settings.mapping,
+                self.mapping_gen,
+                &self.settings.view,
+                &mut self.selected,
+            ),
+            None => self.welcome(ui),
+        });
+
+        self.scripted_shot(&ctx);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.shot.is_none() {
+            eframe::set_value(storage, SETTINGS_KEY, &self.settings);
+        }
+    }
+}

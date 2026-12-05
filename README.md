@@ -12,3 +12,74 @@ Nothing in the math limits weights to 0–1. You may be thinking of probabilitie
 
 Safetensors usually holds raw floats as fp32, fp16 or bf16. What's on disk is the actual signed value.
 GGUF can hold floats too, but it usually holds quantized weights. Each block of weights (for example 32 of them) is stored as small integers, such as 4-bit codes from 0 to 15, plus a per-block scale and sometimes an offset. The real value is recovered as roughly scale × code + offset (in practice often scale × (code − 8)). The raw codes are non-negative integers, but they aren't fractions in 0–1, and the reconstructed weights are signed.
+
+## Building and running
+
+Needs a recent stable Rust toolchain.
+
+```
+cargo run --release                       # start with the welcome screen
+cargo run --release -- path/to/model.gguf # open a file
+cargo run --release -- --sample           # open a small synthetic model
+```
+
+Opening one part of a split model (`name-00001-of-00004.gguf` or `.safetensors`) opens all parts.
+Files can also be dropped on the window. `--help` lists the remaining options, including
+`--screenshot out.png`, which saves a picture of the window once the view has loaded and exits.
+
+## Using it
+
+Every tensor is a rectangle, `rows × cols`, one weight per unit. Tensors are grouped by block
+(`blk.12`, `layers.12`, …) and the blocks are laid out left to right, wrapping into rows.
+Vectors are folded into a block, and very tall matrices such as a token embedding are cut into
+side-by-side bands so that they stay compact.
+
+| Action | How |
+|---|---|
+| Zoom | mouse wheel or pinch; `+` / `-` |
+| Pan | drag; arrow keys (Shift for bigger steps) |
+| Fit the model, or the selected tensor | `F` |
+| One weight per pixel | `1` |
+| Select a tensor | click it, or pick it in the list on the left |
+| Fit a tensor | double-click it |
+| Clear the selection | `Esc` |
+
+Above about 56 pixels per weight the value of each weight is written in its cell. The status
+bar shows the tensor, row, column and exact value under the pointer (and the raw code for
+quantized tensors).
+
+The *Display* panel controls the picture:
+
+- **Show**: weight values, RGB triples (three consecutive weights of a row become one pixel), or
+  the raw quantization codes of quantized tensors.
+- **Zoomed out**: how the weights under one pixel are combined: mean, RMS, largest magnitude,
+  minimum, maximum or range. Weights are centred on zero, so their mean flattens out quickly as
+  you zoom out; RMS usually shows more structure.
+- **Colours**, **Scale**, **Width**, **Centre**, **Curve**: the colour map and the range of values
+  it spans. By default the range is ±3 standard deviations of what is on screen at the current
+  zoom level, centred on zero (or on the mean, for tensors such as norm gains that sit far from
+  zero).
+- **Scale per**: one colour scale per tensor, or one for the whole model.
+
+NaN is drawn magenta and infinity cyan, at every zoom level.
+
+## How it stays fast
+
+The model file is memory-mapped and never loaded. The 1:1 view and the first few zoom levels are
+decoded straight from the file for the part on screen. Coarser levels are built once per tensor
+in the background and kept in a cache (on Windows under `%LOCALAPPDATA%\llm-microscope`), which
+takes roughly 3–4 % of the model's size; *Cache → Clear cache* removes it. Until a tensor has
+been processed, the view is drawn from a sample of its weights and the status bar says
+"Sampled preview".
+
+## Formats
+
+- safetensors: F64, F32, F16, BF16, signed and unsigned integers, BOOL.
+- GGUF v1–v3: the same plain types plus Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, the K-quants (Q2_K to
+  Q8_K), the IQ family (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS)
+  and the ternary types TQ1_0 and TQ2_0. Decoders are checked bit for bit against the `gguf`
+  Python package. Tensors of any other type (Q1_0 and MXFP4, for example) are drawn as hatched
+  placeholders.
+
+Not supported yet: PyTorch pickle files, NumPy, ONNX, legacy GGML (pre-GGUF) files, and comparing
+two models. See `docs/implementation-plan.md`.

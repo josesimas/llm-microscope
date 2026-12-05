@@ -1,0 +1,11 @@
+//! Zoom pyramids: tiles of per-texel statistics for every power-of-two zoom level of a tensor.
+
+pub mod build;
+pub mod disk;
+pub mod stats;
+pub mod store;
+pub mod tile;
+
+pub use stats::{Aggregate, TensorStats};
+pub use store::{BuildState, TileStore};
+pub use tile::{Geom, STORED_LEVEL, TILE, Texel, Tile, TileData, TileKey, View, ViewMode};
