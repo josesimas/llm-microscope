@@ -1,7 +1,7 @@
 //! Menu bar, status bar, tensor list and inspector.
 
 use super::App;
-use super::canvas::format_value;
+use super::canvas::{ViewSettings, format_value};
 use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
 use llm_microscope::layout::Arrangement;
 use llm_microscope::mapping::{Centre, Colormap, Curve, Display, Highlight, Mapping, RangeMode, Scope};
@@ -342,45 +342,8 @@ impl App {
             ui.add_space(4.0);
             ui.strong("Display");
             let running = doc.store.activations().is_some();
-            mapping_controls(ui, &mut self.settings.mapping, doc.store.reference().is_some(), running);
-            let view = &mut self.settings.view;
-            ui.horizontal(|ui| {
-                ui.label("Arrangement");
-                egui::ComboBox::from_id_salt("arrangement").selected_text(view.arrangement.label()).show_ui(ui, |ui| {
-                    let hints = [
-                        "Every tensor in its own shape, grouped by block.",
-                        "One rectangle of all weights in the order they have in the file. Every tensor is \
-                         as wide as the rectangle and starts on a new row.",
-                        "One rectangle of all weights in order of value, smallest first. The weights are \
-                         no longer told apart by tensor.",
-                    ];
-                    for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
-                        ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);
-                    }
-                });
-            });
-            ui.horizontal(|ui| {
-                ui.label("View");
-                ui.selectable_value(&mut view.columns, false, "Flat");
-                ui.selectable_value(&mut view.columns, true, "3D columns").on_hover_text(
-                    "Each weight is a column as high as its value; zoomed out, as high as what \"Zoomed out\" \
-                     makes of the weights under it. Drag to turn, right-drag or Shift-drag to move, scroll to zoom.",
-                );
-            });
-            if view.columns {
-                ui.horizontal(|ui| {
-                    ui.label("Height");
-                    ui.add(egui::Slider::new(&mut view.column_height, 0.05..=4.0).logarithmic(true));
-                });
-                ui.horizontal(|ui| {
-                    ui.label("Drawn as");
-                    ui.selectable_value(&mut view.lines, false, "Columns");
-                    ui.selectable_value(&mut view.lines, true, "Lines")
-                        .on_hover_text(
-                            "A thin vertical line for every weight instead of a solid column: one to two pixels wide, \n                             side by side without gaps.",
-                        );
-                });
-            }
+            let comparing = doc.store.reference().is_some();
+            display_controls(ui, &mut self.settings.mapping, &mut self.settings.view, comparing, running);
             ui.separator();
 
             let shown = self.selected.or(self.canvas.hover.as_ref().map(|h| h.tensor));
@@ -549,7 +512,14 @@ fn format_value_exact(v: f32) -> String {
     if v != 0.0 && v.is_finite() && !(1e-4..1e6).contains(&v.abs()) { format!("{v:e}") } else { format!("{v}") }
 }
 
-fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running: bool) {
+/// The controls of the Display panel in one grid, in four groups set apart by space: what is
+/// shown, its colours, the scale of the colours, and where and how the weights are drawn.
+fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings, comparing: bool, running: bool) {
+    // An empty row between two groups.
+    let gap = |ui: &mut egui::Ui| {
+        ui.allocate_space(vec2(0.0, 3.0));
+        ui.end_row();
+    };
     egui::Grid::new("mapping-grid").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
         ui.label("Show");
         egui::ComboBox::from_id_salt("display")
@@ -583,6 +553,7 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
             }
         });
         ui.end_row();
+        gap(ui);
 
         ui.label("Colours");
         egui::ComboBox::from_id_salt("colormap").selected_text(m.colormap.label()).show_ui(ui, |ui| {
@@ -590,17 +561,24 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
                 let item = ui.selectable_value(&mut m.colormap, c, c.label());
                 if c == Colormap::Rgb {
                     item.on_hover_text(
-                        "Three consecutive weights in a row become the red, green and blue of one pixel, so                          every tensor is drawn a third as wide. Quantization codes stay grey.",
+                        "Three consecutive weights in a row become the red, green and blue of one pixel, so every tensor is drawn a third as wide. Quantization codes stay grey.",
                     );
                 }
             }
         });
         ui.end_row();
 
+        ui.label("Darkest").on_hover_text("How bright the darkest point of the picture is.");
+        ui.add(egui::Slider::new(&mut m.darkest, 0.0..=0.9)).on_hover_text(
+            "The brightness of the darkest point of the picture: 0 is black. Brightness then works on the range              from here up to white.",
+        );
+        ui.end_row();
+
         ui.label("Brightness");
         ui.add(egui::Slider::new(&mut m.brightness, 0.4..=2.5).logarithmic(true))
             .on_hover_text("Lightens or darkens the whole picture, in the flat and the 3D view.");
         ui.end_row();
+        gap(ui);
 
         ui.label("Scale");
         ui.horizontal(|ui| {
@@ -642,8 +620,51 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
                 .on_hover_text("One scale for all tensors, so brightness can be compared between them.");
         });
         ui.end_row();
+        gap(ui);
+
+        ui.label("Arrangement");
+        egui::ComboBox::from_id_salt("arrangement").selected_text(view.arrangement.label()).show_ui(ui, |ui| {
+            let hints = [
+                "Every tensor in its own shape, grouped by block.",
+                "One rectangle of all weights in the order they have in the file. Every tensor is as wide as the                  rectangle and starts on a new row.",
+                "One rectangle of all weights in order of value, smallest first. The weights are no longer told                  apart by tensor.",
+            ];
+            for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
+                ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);
+            }
+        });
+        ui.end_row();
+
+        ui.label("View");
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut view.columns, false, "Flat");
+            ui.selectable_value(&mut view.columns, true, "3D columns").on_hover_text(
+                "Each weight is a column as high as its value; zoomed out, as high as what \"Zoomed out\" makes of                  the weights under it. Drag to turn, right-drag or Shift-drag to move, scroll to zoom.",
+            );
+        });
+        ui.end_row();
+
+        if view.columns {
+            ui.label("Height");
+            ui.add(egui::Slider::new(&mut view.column_height, 0.05..=4.0).logarithmic(true));
+            ui.end_row();
+
+            ui.label("Drawn as");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut view.lines, false, "Columns");
+                ui.selectable_value(&mut view.lines, true, "Lines").on_hover_text(
+                    "A thin vertical line for every weight instead of a solid column: one to two pixels wide,                      side by side without gaps.",
+                );
+            });
+            ui.end_row();
+        }
     });
-    if ui.small_button("Reset").clicked() {
+    ui.add_space(4.0);
+    if ui
+        .small_button("Reset")
+        .on_hover_text("Puts what is shown, the colours and the scale back as they were.")
+        .clicked()
+    {
         *m = Mapping::default();
     }
 }

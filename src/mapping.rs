@@ -121,6 +121,9 @@ pub struct Mapping {
     pub sigmas: f32,
     /// Lightens (above 1) or darkens (below 1) the whole picture.
     pub brightness: f32,
+    /// The brightness of the darkest point of the picture, 0 (black) … 1; `brightness` works
+    /// on the range from here up to white.
+    pub darkest: f32,
 }
 
 impl Default for Mapping {
@@ -135,6 +138,7 @@ impl Default for Mapping {
             scope: Scope::Tensor,
             sigmas: 3.0,
             brightness: 1.0,
+            darkest: 0.0,
         }
     }
 }
@@ -254,15 +258,19 @@ impl Mapping {
         out
     }
 
-    /// Applies [`Mapping::brightness`] to finished pixels. It bends the scale from dark to
-    /// light instead of multiplying, so that nothing is pushed to plain white or black.
+    /// Applies [`Mapping::brightness`] and [`Mapping::darkest`] to finished pixels. Brightness
+    /// bends the scale from dark to light instead of multiplying, so that nothing is pushed to
+    /// plain white or black; the result is then fitted between the darkest level and white.
     fn brighten(&self, pixels: &mut [u8]) {
-        if self.brightness == 1.0 || self.brightness.is_nan() || self.brightness <= 0.0 {
+        let bend = if self.brightness > 0.0 { 1.0 / self.brightness } else { 1.0 };
+        let floor = if self.darkest > 0.0 { self.darkest.min(1.0) } else { 0.0 };
+        if bend == 1.0 && floor == 0.0 {
             return;
         }
         let mut table = [0u8; 256];
         for (i, t) in table.iter_mut().enumerate() {
-            *t = ((i as f32 / 255.0).powf(1.0 / self.brightness) * 255.0 + 0.5) as u8;
+            let bent = (i as f32 / 255.0).powf(bend);
+            *t = ((floor + (1.0 - floor) * bent) * 255.0 + 0.5) as u8;
         }
         for px in pixels.as_chunks_mut::<4>().0 {
             for c in &mut px[..3] {
@@ -657,6 +665,13 @@ mod tests {
         let (lighter, darker) = (grey(2.0), grey(0.5));
         assert!(lighter[4] > 170 && darker[4] < 80);
         assert_eq!((lighter[0], lighter[8], darker[0], darker[8]), (0, 255, 0, 255));
+
+        // The darkest level lifts black and leaves white; brightness works from there up.
+        let lifted = |brightness| Mapping { brightness, darkest: 0.4, ..base() }.render(n, &tile);
+        assert_eq!(lifted(1.0), [102, 102, 102, 255, 179, 179, 179, 255, 255, 255, 255, 255]);
+        let (lighter, darker) = (lifted(2.0), lifted(0.5));
+        assert!(lighter[4] > 179 && darker[4] < 179 && darker[4] > 102);
+        assert_eq!((lighter[0], lighter[8], darker[0], darker[8]), (102, 255, 102, 255));
     }
 
     #[test]

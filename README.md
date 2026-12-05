@@ -65,7 +65,9 @@ The *Display* panel controls the picture:
   By default the range is ±3 standard deviations of what is on screen at the current
   zoom level, centred on zero (or on the mean, for tensors such as norm gains that sit far from
   zero).
-- **Brightness**: lightens or darkens the whole picture, flat or 3D.
+- **Darkest** and **Brightness**: *Darkest* sets how bright the darkest point of the picture
+  is, from black upwards; *Brightness* lightens or darkens the picture between that level and
+  white. Both apply to the flat and the 3D view.
 - **Scale per**: one colour scale per tensor, or one for the whole model.
 
 NaN is drawn magenta and infinity cyan, at every zoom level.
