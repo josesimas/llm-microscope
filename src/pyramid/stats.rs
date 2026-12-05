@@ -293,7 +293,7 @@ mod tests {
     fn small_tensor_stats_are_exact() {
         let values: Vec<f32> = (0..100).map(|v| v as f32).collect();
         let (_tmp, model) = model_from_f32(&[10, 10], &values);
-        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar }).unwrap();
+        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 }).unwrap();
         assert!(s.exact);
         assert_eq!((s.min, s.max, s.mean), (0.0, 99.0, 49.5));
         assert!((s.std - 28.866).abs() < 0.01);
@@ -318,7 +318,7 @@ mod tests {
             })
             .collect();
         let (_tmp, model) = model_from_f32(&[600, 600], &values);
-        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar }).unwrap();
+        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 }).unwrap();
         assert!(!s.exact);
         assert!(s.mean.abs() < 0.02);
         assert!((s.std - 0.2887).abs() < 0.02);
@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn constant_tensor_has_a_usable_histogram() {
         let (_tmp, model) = model_from_f32(&[4, 4], &[1.0; 16]);
-        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar }).unwrap();
+        let s = sample_stats(&model, None, View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 }).unwrap();
         assert_eq!(s.std, 0.0);
         assert!(s.hist.hi > s.hist.lo);
         assert_eq!(s.hist.bins.iter().sum::<u32>(), 16);

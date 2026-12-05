@@ -3,9 +3,10 @@
 use super::App;
 use super::canvas::format_value;
 use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
+use llm_microscope::layout::Arrangement;
 use llm_microscope::mapping::{Centre, Colormap, Curve, Display, Highlight, Mapping, RangeMode, Scope};
 use llm_microscope::pyramid::disk::cache_size;
-use llm_microscope::pyramid::{Aggregate, BuildState, TensorStats, View, ViewMode};
+use llm_microscope::pyramid::{Aggregate, BuildState, TensorStats, ViewMode};
 use std::path::PathBuf;
 
 pub fn human_bytes(n: u64) -> String {
@@ -117,6 +118,11 @@ impl App {
                 ui.checkbox(&mut self.settings.view.minimap, "Minimap");
                 ui.separator();
                 ui.checkbox(&mut self.settings.view.columns, "3D columns");
+                ui.menu_button("Arrangement", |ui| {
+                    for a in Arrangement::ALL {
+                        ui.radio_value(&mut self.settings.view.arrangement, a, a.label());
+                    }
+                });
                 ui.menu_button("Background", |ui| {
                     for b in super::canvas::Background::ALL {
                         ui.radio_value(&mut self.settings.view.background, b, b.label());
@@ -208,8 +214,13 @@ impl App {
                 }
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| match &self.canvas.hover {
                     Some(h) => {
-                        let meta = &doc.model.tensors[h.tensor as usize];
-                        let mut text = format!("{}   row {}  col {}", meta.name, h.row, h.col);
+                        let mut text = match doc.model.tensors.get(h.tensor as usize) {
+                            Some(meta) => format!("{}   row {}  col {}", meta.name, h.row, h.col),
+                            None => match h.index {
+                                Some(rank) => format!("All weights, sorted by value   rank {}", rank + 1),
+                                None => "All weights, sorted by value".to_string(),
+                            },
+                        };
                         match (h.index, h.value) {
                             (None, _) => text += "   (padding)",
                             (_, Some(v)) => text += &format!("   value {}", format_value_exact(v)),
@@ -296,12 +307,12 @@ impl App {
             });
         } else {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                for group in &doc.layout.groups {
+                for group in &doc.logical.groups {
                     let weights: u64 = group.tensors.iter().map(|&t| doc.model.tensors[t as usize].count).sum();
                     let title = format!("{}   ({}, {})", group.label, group.tensors.len(), human_count(weights));
                     egui::CollapsingHeader::new(title)
                         .id_salt(&group.label)
-                        .default_open(doc.layout.groups.len() <= 3)
+                        .default_open(doc.logical.groups.len() <= 3)
                         .show(ui, |ui| {
                             for &t in &group.tensors {
                                 let name = &doc.model.tensors[t as usize].name;
@@ -333,6 +344,21 @@ impl App {
             mapping_controls(ui, &mut self.settings.mapping, doc.store.reference().is_some(), running);
             let view = &mut self.settings.view;
             ui.horizontal(|ui| {
+                ui.label("Arrangement");
+                egui::ComboBox::from_id_salt("arrangement").selected_text(view.arrangement.label()).show_ui(ui, |ui| {
+                    let hints = [
+                        "Every tensor in its own shape, grouped by block.",
+                        "One rectangle of all weights in the order they have in the file. Every tensor is \
+                         as wide as the rectangle and starts on a new row.",
+                        "One rectangle of all weights in order of value, smallest first. The weights are \
+                         no longer told apart by tensor.",
+                    ];
+                    for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
+                        ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);
+                    }
+                });
+            });
+            ui.horizontal(|ui| {
                 ui.label("View");
                 ui.selectable_value(&mut view.columns, false, "Flat");
                 ui.selectable_value(&mut view.columns, true, "3D columns").on_hover_text(
@@ -349,6 +375,8 @@ impl App {
             ui.separator();
 
             let shown = self.selected.or(self.canvas.hover.as_ref().map(|h| h.tensor));
+            // The rectangle of all weights in order of value is no tensor.
+            let shown = shown.filter(|&t| (t as usize) < doc.model.tensors.len());
             ui.strong(if self.selected.is_some() { "Selected tensor" } else { "Tensor under pointer" });
             match shown {
                 None => {
@@ -369,7 +397,7 @@ impl App {
                         (Display::Diff, Some((_, Ok(_)))) => ViewMode::Diff,
                         _ => ViewMode::Scalar,
                     };
-                    let stats = doc.store.stats(t, mode);
+                    let stats = doc.store.stats(doc.view(t, mode));
                     egui::Grid::new("tensor-grid").num_columns(2).spacing([12.0, 3.0]).show(ui, |ui| {
                         let mut kv = |k: &str, v: String| {
                             ui.weak(k);
@@ -394,7 +422,9 @@ impl App {
                                 // Size of the difference next to the size of the weights themselves.
                                 let rms = |s: &TensorStats| (s.mean * s.mean + s.std * s.std).sqrt();
                                 kv("Diff. RMS", format!("{}{approx}", format_value(rms(s))));
-                                if let Some(base) = doc.store.stats(t, ViewMode::Scalar).filter(|b| rms(b) > 0.0) {
+                                if let Some(base) =
+                                    doc.store.stats(doc.view(t, ViewMode::Scalar)).filter(|b| rms(b) > 0.0)
+                                {
                                     kv("Relative", format!("{:.3} %{approx}", 100.0 * rms(s) / rms(&base)));
                                 }
                             }
@@ -431,7 +461,7 @@ impl App {
                         ui.weak("This tensor's type cannot be decoded, so it is not drawn.");
                     } else if let Some(s) = &stats {
                         if !s.exact && !matches!(mode, ViewMode::Contrib(_)) {
-                            let state = doc.store.build_state(View { tensor: t, mode });
+                            let state = doc.store.build_state(doc.view(t, mode));
                             let note = match state {
                                 BuildState::Failed => "≈ from a sample; reading the full tensor failed.",
                                 _ => "≈ from a sample; exact once the tensor has been read in full.",

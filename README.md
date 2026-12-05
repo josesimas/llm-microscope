@@ -80,6 +80,28 @@ only from their smallest and largest value, so more lights up than at one weight
 *View → Background* swaps the dark background for white, or for a light grey that rises to
 almost white.
 
+## Arrangements
+
+*Arrangement* in the *Display* panel (or *View → Arrangement*) chooses where the weights are
+placed. Colours, zoom levels, the 3D view, comparing and running a prompt work the same in all
+three.
+
+- **Logical** is the default described above: every tensor in its own shape, grouped by block.
+- **Physical** is one rectangle of all weights in the order they have in the file, blocks
+  ignored. Every tensor is laid out in rows as wide as the rectangle, one tensor under the
+  other, so each starts on a new row and its last row is only partly filled. Tensors can still
+  be pointed at, selected and named, and the status bar gives the row and column a weight has
+  in its tensor.
+- **Sorted by value** is one rectangle of all weights of the model from the smallest, top left,
+  to the largest. It sorts what *Show* shows: weights, codes, differences, or the contributions
+  for the selected token. The weights are no longer told apart by tensor, so there is nothing
+  to select, and the status bar gives the rank of the weight under the pointer. Values are
+  exact to within 0.05 %: the weights are counted into about a million narrow ranges of values
+  instead of being kept in memory. *Zoomed out: Mean* shows the ramp best; with RMS both ends
+  of the rectangle are strong and the middle, around zero, is weak.
+
+From the command line: `--arrangement physical` or `--arrangement sorted`.
+
 ## The 3D view
 
 *View → 3D columns*, or *3D columns* in the *Display* panel, stands the picture up: every weight

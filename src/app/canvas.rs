@@ -6,9 +6,9 @@ use egui::{
 };
 use llm_microscope::camera::Camera;
 use llm_microscope::decode::{DecodeKind, decode_range};
-use llm_microscope::layout::Rect64;
+use llm_microscope::layout::{Arrangement, Rect64};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
-use llm_microscope::pyramid::{Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode};
+use llm_microscope::pyramid::{ALL, Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode};
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -89,6 +89,8 @@ pub struct ViewSettings {
     /// Height of the columns, as a multiple of the usual.
     pub column_height: f32,
     pub background: Background,
+    /// Where the weights are placed.
+    pub arrangement: Arrangement,
 }
 
 impl Default for ViewSettings {
@@ -101,6 +103,7 @@ impl Default for ViewSettings {
             columns: false,
             column_height: 1.0,
             background: Background::Dark,
+            arrangement: Arrangement::Logical,
         }
     }
 }
@@ -252,8 +255,23 @@ pub(super) fn activation(doc: &Doc, tensor: u32) -> Option<(u32, Scale)> {
 
 /// The views drawn for a tensor: one, or the three channels when `rgb` asks for RGB triples.
 pub(super) fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
-    let meta = &doc.model.tensors[tensor as usize];
-    let v = |mode| View { tensor, mode };
+    let v = |mode| doc.view(tensor, mode);
+    let Some(meta) = doc.model.tensors.get(tensor as usize) else {
+        // All weights in order of value: whatever the display shows of any tensor.
+        let mode = match display {
+            Display::Contribution if let Some(a) = doc.store.activations() => ViewMode::Contrib(a.epoch),
+            Display::Codes if doc.model.tensors.iter().any(|t| t.drawable() && t.dtype.is_quantized()) => {
+                ViewMode::Codes
+            }
+            Display::Diff if doc.store.reference().is_some() => ViewMode::Diff,
+            _ => ViewMode::Scalar,
+        };
+        return if rgb && mode.rgb(0) != mode {
+            ([v(mode.rgb(0)), v(mode.rgb(1)), v(mode.rgb(2))], 3)
+        } else {
+            ([v(mode); 3], 1)
+        };
+    };
     let mode = match display {
         Display::Contribution if let Some((epoch, _)) = activation(doc, tensor) => ViewMode::Contrib(epoch),
         Display::Codes if meta.dtype.is_quantized() => ViewMode::Codes,
@@ -261,7 +279,7 @@ pub(super) fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> 
         _ => ViewMode::Scalar,
     };
     // Codes have no RGB-triple view: `rgb` leaves them as they are.
-    if rgb && meta.cols >= 3 && mode.rgb(0) != mode {
+    if rgb && (meta.cols >= 3 || doc.layout.wrap >= 3) && mode.rgb(0) != mode {
         ([v(mode.rgb(0)), v(mode.rgb(1)), v(mode.rgb(2))], 3)
     } else {
         ([v(mode); 3], 1)
@@ -315,7 +333,7 @@ impl Canvas {
     /// Handles a pending request to fit the whole model or one tensor in a view of `vw` × `vh`.
     pub(super) fn apply_fit(&mut self, doc: &Doc, vw: f64, vh: f64) {
         if let Some(t) = self.fit_tensor.take()
-            && let Some(r) = doc.layout.rects.get(t as usize).copied().flatten()
+            && let Some(r) = doc.layout.rect(t)
         {
             self.camera.fit(&r, vw, vh);
             self.fit_all = false;
@@ -329,8 +347,22 @@ impl Canvas {
     /// What lies at a point of the layout.
     pub(super) fn hover_at(&self, doc: &Doc, mapping: &Mapping, wx: f64, wy: f64) -> Option<Hover> {
         let (t, row, col) = doc.layout.hit(wx, wy)?;
-        let meta = &doc.model.tensors[t as usize];
-        let index = Some(row * meta.cols + col).filter(|&i| i < meta.count);
+        let Some(meta) = doc.model.tensors.get(t as usize) else {
+            // All weights in order of value: the position is a rank.
+            let (view, _) = views_for(mapping.display, false, t, doc);
+            let rank = row * view[0].wrap as u64 + col;
+            let value = doc.store.sorted_value(view[0].mode, rank);
+            let index = value.map(|_| rank);
+            return Some(Hover { tensor: t, row, col, index, value, code: None, other: None, input: None });
+        };
+        // Wrapped to another width, the position is counted along the weights.
+        let (row, col, index) = match doc.layout.wrap as u64 {
+            0 => (row, col, Some(row * meta.cols + col).filter(|&i| i < meta.count)),
+            width => match Some(row * width + col).filter(|&i| i < meta.count) {
+                Some(i) => (i / meta.cols.max(1), i % meta.cols.max(1), Some(i)),
+                None => (row, col, None),
+            },
+        };
         let read = |model: &Model, meta: &TensorMeta, kind| {
             let bytes = model.tensor_bytes(meta).ok()?;
             let mut out = [0f32; 1];
@@ -396,7 +428,7 @@ impl Canvas {
             self.hover = self.hover_at(doc, mapping, wx, wy);
         }
         if response.clicked() {
-            *selected = self.hover.as_ref().map(|h| h.tensor);
+            *selected = self.hover.as_ref().map(|h| h.tensor).filter(|&t| t != ALL);
         }
         if response.double_clicked() {
             match self.hover.as_ref() {
@@ -422,44 +454,61 @@ impl Canvas {
                 continue;
             }
             for &tensor in &group.tensors {
-                let Some(wr) = doc.layout.rects[tensor as usize] else { continue };
+                let Some(wr) = doc.layout.rect(tensor) else { continue };
                 if !wr.intersects(&visible) {
                     continue;
                 }
-                let meta = &doc.model.tensors[tensor as usize];
+                let meta = doc.model.tensors.get(tensor as usize);
                 let sr = self.world_rect_to_screen(&wr);
                 if sr.width() < 0.4 && sr.height() < 0.4 {
                     continue;
                 }
-                let bands = &doc.layout.bands[tensor as usize];
+                let bands = doc.layout.bands_of(tensor);
                 for band in bands {
                     painter.rect_filled(self.world_rect_to_screen(&band.rect), 0.0, tensor_back);
                 }
                 labels.push((tensor, sr));
-                if !meta.drawable() {
-                    paint_unsupported(&painter, sr, &format!("{}: not supported", meta.dtype.name()));
-                    continue;
-                }
-                if mapping.display == Display::Contribution && activation(doc, tensor).is_none() {
-                    paint_unsupported(&painter, sr, "not multiplied in this run");
-                    continue;
-                }
-                if mapping.display == Display::Diff
-                    && let Some(Err(why)) = doc.store.reference().map(|r| r.pairs[tensor as usize])
-                {
-                    paint_unsupported(&painter, sr, why);
-                    continue;
+                if let Some(meta) = meta {
+                    if !meta.drawable() {
+                        paint_unsupported(&painter, sr, &format!("{}: not supported", meta.dtype.name()));
+                        continue;
+                    }
+                    if mapping.display == Display::Contribution && activation(doc, tensor).is_none() {
+                        paint_unsupported(&painter, sr, "not multiplied in this run");
+                        continue;
+                    }
+                    if mapping.display == Display::Diff
+                        && let Some(Err(why)) = doc.store.reference().map(|r| r.pairs[tensor as usize])
+                    {
+                        paint_unsupported(&painter, sr, why);
+                        continue;
+                    }
                 }
 
                 let (views, nviews) = views_for(mapping.display, mapping.colormap == Colormap::Rgb, tensor, doc);
                 let views = &views[..nviews];
-                let geom = Geom::new(meta, views[0].mode);
+                // `ready` is false while all weights are still being put in order.
+                let Some((geom, ready)) = doc.geom(views[0]) else {
+                    info.missing_tiles += 1;
+                    painter.text(
+                        sr.intersect(rect).center(),
+                        Align2::CENTER_CENTER,
+                        "Sorting all weights by value…",
+                        FontId::proportional(14.0),
+                        settings.background.text(),
+                    );
+                    continue;
+                };
                 if geom.is_empty() {
                     continue;
                 }
+                if !ready {
+                    info.missing_tiles += 1;
+                }
                 let stats: Option<Arc<TensorStats>> = match mapping.scope {
-                    Scope::Tensor => doc.store.stats(tensor, views[0].mode),
-                    Scope::Model => doc.pooled_stats(views[0].mode),
+                    _ if !ready => None,
+                    Scope::Model if meta.is_some() => doc.pooled_stats(views[0].mode),
+                    _ => doc.store.stats(views[0]),
                 };
 
                 // The level whose texels are between half a pixel and one pixel on screen.
@@ -531,7 +580,7 @@ impl Canvas {
                             }
                             let have_all =
                                 views.iter().all(|&view| doc.store.get(TileKey { view, level, tx, ty }).is_some());
-                            if !have_all {
+                            if !have_all && ready {
                                 let failed =
                                     views.iter().any(|&view| doc.store.failed(TileKey { view, level, tx, ty }));
                                 if !failed {
@@ -584,7 +633,7 @@ impl Canvas {
                         && views.len() == 1
                         && let Some(stats) = &stats
                     {
-                        self.paint_values(&painter, doc, mapping, stats, views[0], &wr, band.row0, &visible);
+                        self.paint_values(&painter, doc, mapping, stats, views[0], &geom, &wr, band.row0, &visible);
                     }
                 }
             }
@@ -616,10 +665,9 @@ impl Canvas {
                 painter.rect_stroke(sr, 0.0, Stroke::new(1.0, colour), StrokeKind::Outside);
             }
             if settings.labels && sr.width() > 150.0 && sr.height() > 28.0 {
-                let meta = &doc.model.tensors[tensor as usize];
                 // Keep the label on screen while its tensor is.
                 let anchor = pos2(sr.left().max(rect.left()) + 5.0, sr.top().max(rect.top()) + 4.0);
-                let text = format!("{}  ·  {}  ·  {}", meta.name, meta.shape_string(), meta.dtype.name());
+                let text = doc.title(tensor);
                 let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::from_gray(235));
                 if galley.size().x + 12.0 < sr.right().min(rect.right()) - anchor.x {
                     let bg = Rect::from_min_size(anchor - vec2(3.0, 2.0), galley.size() + vec2(6.0, 4.0));
@@ -748,17 +796,17 @@ impl Canvas {
         mapping: &Mapping,
         stats: &TensorStats,
         view: View,
+        geom: &Geom,
         wr: &Rect64,
         row0: u64,
         visible: &Rect64,
     ) {
-        let meta = &doc.model.tensors[view.tensor as usize];
         let norm = mapping.norm(stats, 0, false);
         let c0 = ((visible.x - wr.x).floor().max(0.0)) as u64;
         let r0 = row0 + ((visible.y - wr.y).floor().max(0.0)) as u64;
-        let c1 = (((visible.right() - wr.x).ceil().max(0.0)) as u64).min(meta.cols);
+        let c1 = (((visible.right() - wr.x).ceil().max(0.0)) as u64).min(geom.cols);
         let r1 = row0 + (((visible.bottom() - wr.y).ceil().max(0.0)) as u64).min(wr.h as u64);
-        let r1 = r1.min(meta.rows);
+        let r1 = r1.min(geom.rows);
         if (c1.saturating_sub(c0)) * (r1.saturating_sub(r0)) > 4000 {
             return;
         }
@@ -816,7 +864,7 @@ impl Canvas {
         painter.rect_stroke(frame, 4.0, Stroke::new(1.0, OUTLINE), StrokeKind::Inside);
         for g in &doc.layout.groups {
             for &t in &g.tensors {
-                for band in &doc.layout.bands[t as usize] {
+                for band in doc.layout.bands_of(t) {
                     let r = band.rect;
                     let mr = Rect::from_min_max(to_mini(r.x, r.y), to_mini(r.right(), r.bottom()));
                     if mr.width() < 0.3 && mr.height() < 0.3 {

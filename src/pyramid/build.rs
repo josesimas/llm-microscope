@@ -1,5 +1,6 @@
 //! Making tiles: directly from the weights, by reducing four child tiles, or by sampling.
 
+use super::sorted::Sorted;
 use super::tile::{Accum, Geom, Planes, STORED_LEVEL, TILE, Texel, Tile, TileData, View, ViewMode};
 use crate::decode::{DecodeKind, decode_range};
 use crate::source::{DType, Model, TensorMeta};
@@ -81,6 +82,8 @@ pub struct Reader<'a> {
     tmp: Vec<f32>,
     /// Whole columns of a row, from which a strided view picks its own.
     wide: Vec<f32>,
+    /// Read from here instead of from a tensor.
+    sorted: Option<Arc<Sorted>>,
 }
 
 impl<'a> Reader<'a> {
@@ -103,19 +106,34 @@ impl<'a> Reader<'a> {
             dtype: meta.dtype,
             minus,
             scale: None,
-            geom: Geom::new(meta, view.mode),
+            geom: Geom::of(meta, view),
             tmp: Vec::new(),
             wide: Vec::new(),
+            sorted: None,
         })
+    }
+
+    /// A reader of all weights in order of value, for a view of [`super::tile::ALL`].
+    pub fn sorted(sorted: Arc<Sorted>, view: View) -> Reader<'static> {
+        Reader {
+            bytes: &[],
+            dtype: DType::F32,
+            minus: None,
+            scale: None,
+            geom: Geom::flat(sorted.count, view.mode, view.wrap),
+            tmp: Vec::new(),
+            wide: Vec::new(),
+            sorted: Some(sorted),
+        }
     }
 
     /// A reader whose weights are multiplied by `scale`, for [`ViewMode::Contrib`].
     pub fn with_scale(model: &'a Model, view: View, scale: Scale) -> Result<Self> {
         let mut reader = Self::with_reference(model, None, view)?;
         if let Scale::Cols(x) = &scale
-            && x.len() as u64 != reader.geom.real_cols
+            && x.len() as u64 != reader.geom.natural_cols
         {
-            anyhow::bail!("{} activations for {} columns", x.len(), reader.geom.real_cols);
+            anyhow::bail!("{} activations for {} columns", x.len(), reader.geom.natural_cols);
         }
         reader.scale = Some(scale);
         Ok(reader)
@@ -123,6 +141,10 @@ impl<'a> Reader<'a> {
 
     /// Reads weights `start..` in flattened tensor order, ignoring the view's stride.
     pub fn read_flat(&mut self, start: u64, out: &mut [f32]) -> Result<()> {
+        if let Some(sorted) = &self.sorted {
+            sorted.read(start, out);
+            return Ok(());
+        }
         decode_range(self.bytes, self.dtype, self.geom.kind, start, out)?;
         if let Some((bytes, dtype)) = self.minus {
             self.tmp.resize(out.len(), 0.0);
@@ -131,7 +153,7 @@ impl<'a> Reader<'a> {
                 *o -= *b;
             }
         }
-        let cols = self.geom.real_cols.max(1);
+        let cols = self.geom.natural_cols.max(1);
         match &self.scale {
             Some(Scale::Cols(x)) => {
                 let mut c = (start % cols) as usize;
@@ -307,7 +329,16 @@ pub fn build_pyramid(
     view: View,
     cancel: &(dyn Fn() -> bool + Sync),
 ) -> Result<Option<BuiltPyramid>> {
-    let geom = Geom::new(&model.tensors[view.tensor as usize], view.mode);
+    let geom = Geom::of(&model.tensors[view.tensor as usize], view);
+    build_pyramid_with(geom, &|| Reader::with_reference(model, reference, view), cancel)
+}
+
+/// As [`build_pyramid`], of whatever the readers that `make` opens read; `geom` is theirs.
+pub fn build_pyramid_with<'a>(
+    geom: Geom,
+    make: &(dyn Fn() -> Result<Reader<'a>> + Sync),
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Option<BuiltPyramid>> {
     let max_level = geom.max_level();
     if geom.is_empty() || max_level < STORED_LEVEL {
         return Ok(None);
@@ -316,16 +347,13 @@ pub fn build_pyramid(
     let coords: Vec<(u32, u32)> = (0..ny).flat_map(|ty| (0..nx).map(move |tx| (tx, ty))).collect();
     let base: Vec<((u32, u32), Tile)> = coords
         .par_iter()
-        .map_init(
-            || Reader::with_reference(model, reference, view),
-            |reader, &(tx, ty)| -> Result<Option<((u32, u32), Tile)>> {
-                if cancel() {
-                    anyhow::bail!("cancelled");
-                }
-                let reader = reader.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
-                Ok(build_direct(reader, STORED_LEVEL, tx, ty)?.map(|t| ((tx, ty), t)))
-            },
-        )
+        .map_init(make, |reader, &(tx, ty)| -> Result<Option<((u32, u32), Tile)>> {
+            if cancel() {
+                anyhow::bail!("cancelled");
+            }
+            let reader = reader.as_mut().map_err(|e| anyhow::anyhow!("{e:#}"))?;
+            Ok(build_direct(reader, STORED_LEVEL, tx, ty)?.map(|t| ((tx, ty), t)))
+        })
         .collect::<Result<Vec<_>>>()?
         .into_iter()
         .flatten()
@@ -385,7 +413,7 @@ mod tests {
             .collect()
     }
 
-    const SCALAR: View = View { tensor: 0, mode: ViewMode::Scalar };
+    const SCALAR: View = View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 };
 
     #[test]
     fn level_zero_is_the_weights() {
@@ -415,7 +443,7 @@ mod tests {
     fn rgb_channels_pick_every_third_column() {
         let values: Vec<f32> = (0..20).map(|v| v as f32).collect();
         let (_tmp, model) = model_from_f32(&[2, 10], &values);
-        let mut r = Reader::new(&model, View { tensor: 0, mode: ViewMode::Rgb(1) }).unwrap();
+        let mut r = Reader::new(&model, View { tensor: 0, mode: ViewMode::Rgb(1), wrap: 0 }).unwrap();
         let t = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
         assert_eq!((t.w, t.h), (3, 2));
         assert_eq!(t.data, TileData::Values(vec![1.0, 4.0, 7.0, 11.0, 14.0, 17.0]));
@@ -426,7 +454,7 @@ mod tests {
         let values: Vec<f32> = (0..20).map(|v| v as f32).collect();
         let (_tmp, model) = model_from_f32(&[2, 10], &values);
         let x: Vec<f32> = (0..10).map(|c| 10f32.powi(c % 3)).collect();
-        let view = View { tensor: 0, mode: ViewMode::ContribRgb(7, 1) };
+        let view = View { tensor: 0, mode: ViewMode::ContribRgb(7, 1), wrap: 0 };
         let mut r = Reader::with_scale(&model, view, Scale::Cols(x.into())).unwrap();
         let t = build_direct(&mut r, 0, 0, 0).unwrap().unwrap();
         // Columns 1, 4 and 7 of each row, each times 10.

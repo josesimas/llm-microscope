@@ -73,9 +73,16 @@ impl ViewMode {
 /// A tensor seen through a [`ViewMode`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct View {
+    /// Index of the tensor, or [`ALL`].
     pub tensor: u32,
     pub mode: ViewMode,
+    /// Lay the weights out in rows of this many instead of in the tensor's own shape; 0 keeps
+    /// the shape.
+    pub wrap: u32,
 }
+
+/// Stands for every weight of the model, in order of value, where a tensor index is expected.
+pub const ALL: u32 = u32::MAX;
 
 /// Geometry of a view at level 0.
 #[derive(Clone, Copy, Debug)]
@@ -87,8 +94,10 @@ pub struct Geom {
     pub stride: u64,
     /// Offset of this view's column within each stride.
     pub chan: u64,
-    /// Columns of the underlying tensor.
+    /// Weights per row: the columns of the tensor, or the width its weights are wrapped to.
     pub real_cols: u64,
+    /// Columns of the tensor itself, whatever the rows drawn.
+    pub natural_cols: u64,
     /// Number of weights in the underlying tensor.
     pub count: u64,
     pub kind: DecodeKind,
@@ -101,7 +110,46 @@ impl Geom {
             Some(c) => (3, c.min(2) as u64),
             None => (1, 0),
         };
-        Self { rows: meta.rows, cols: meta.cols / stride, stride, chan, real_cols: meta.cols, count: meta.count, kind }
+        Self {
+            rows: meta.rows,
+            cols: meta.cols / stride,
+            stride,
+            chan,
+            real_cols: meta.cols,
+            natural_cols: meta.cols,
+            count: meta.count,
+            kind,
+        }
+    }
+
+    /// The geometry of a view, which may wrap the weights to a width of its own.
+    pub fn of(meta: &TensorMeta, view: View) -> Self {
+        let mut g = Self::new(meta, view.mode);
+        if view.wrap > 0 {
+            g.real_cols = view.wrap as u64;
+            g.cols = g.real_cols / g.stride;
+            g.rows = g.count.div_ceil(g.real_cols);
+        }
+        g
+    }
+
+    /// `count` values in rows of `wrap`, belonging to no tensor.
+    pub fn flat(count: u64, mode: ViewMode, wrap: u32) -> Self {
+        let (stride, chan) = match mode.channel() {
+            Some(c) => (3, c.min(2) as u64),
+            None => (1, 0),
+        };
+        let width = (wrap as u64).max(1);
+        Self {
+            rows: count.div_ceil(width),
+            cols: width / stride,
+            stride,
+            chan,
+            real_cols: width,
+            natural_cols: width,
+            count,
+            kind: DecodeKind::Values,
+        }
     }
 
     pub fn is_empty(&self) -> bool {

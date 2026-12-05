@@ -7,9 +7,9 @@ mod scene;
 mod video;
 
 use canvas::{Canvas, ViewSettings};
-use llm_microscope::layout::{self, Layout};
+use llm_microscope::layout::{self, Arrangement, Layout};
 use llm_microscope::mapping::{self, Colormap, Display, Mapping};
-use llm_microscope::pyramid::{Aggregate, TensorStats, TileStore, ViewMode};
+use llm_microscope::pyramid::{ALL, Aggregate, Geom, TensorStats, TileStore, View, ViewMode};
 use llm_microscope::source::Model;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -24,7 +24,11 @@ type Pooled = (u64, Option<Arc<TensorStats>>);
 pub struct Doc {
     pub model: Arc<Model>,
     pub store: TileStore,
+    /// Where the weights are drawn.
     pub layout: Layout,
+    /// The layout by block, which the tensor list follows whatever is drawn.
+    pub logical: Layout,
+    pub arrangement: Arrangement,
     pub path: PathBuf,
     /// File of the model this one is compared with.
     pub reference_path: Option<PathBuf>,
@@ -55,12 +59,50 @@ impl Doc {
         Ok(Self {
             model,
             store,
+            logical: layout.clone(),
             layout,
+            arrangement: Arrangement::Logical,
             path: path.to_owned(),
             reference_path,
             opened: Instant::now(),
             pooled: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Places the weights anew.
+    pub fn rearrange(&mut self, arrangement: Arrangement) {
+        self.layout = match arrangement {
+            Arrangement::Logical => self.logical.clone(),
+            other => layout::arrange(&self.model, other),
+        };
+        self.arrangement = arrangement;
+        self.store.set_wrap(self.layout.wrap);
+        self.pooled.lock().unwrap().clear();
+    }
+
+    /// The view of a tensor (or of [`ALL`]) in the current arrangement.
+    pub fn view(&self, tensor: u32, mode: ViewMode) -> View {
+        let wrap = match self.layout.all {
+            Some((_, width)) if tensor == ALL => width,
+            _ => self.layout.wrap,
+        };
+        View { tensor, mode, wrap }
+    }
+
+    /// The geometry of a view, and whether its tiles can be asked for yet.
+    pub fn geom(&self, view: View) -> Option<(Geom, bool)> {
+        match self.model.tensors.get(view.tensor as usize) {
+            Some(meta) => Some((Geom::of(meta, view), true)),
+            None => self.store.sorted_geom(view),
+        }
+    }
+
+    /// What a tensor is called on the canvas.
+    pub fn title(&self, tensor: u32) -> String {
+        match self.model.tensors.get(tensor as usize) {
+            Some(meta) => format!("{}  ·  {}  ·  {}", meta.name, meta.shape_string(), meta.dtype.name()),
+            None => "All weights, sorted by value".to_string(),
+        }
     }
 
     /// Statistics of all tensors together, for the model-wide colour scale.
@@ -78,7 +120,7 @@ impl Doc {
             .iter()
             .enumerate()
             .filter(|(_, t)| t.drawable() && (mode != ViewMode::Codes || t.dtype.is_quantized()))
-            .filter_map(|(i, t)| Some((t.count, self.store.stats(i as u32, mode)?)))
+            .filter_map(|(i, t)| Some((t.count, self.store.stats(self.view(i as u32, mode))?)))
             .collect();
         let stats = if parts.is_empty() {
             None
@@ -131,6 +173,8 @@ pub struct Options {
     pub columns: bool,
     /// `dark`, `white` or `sweep`.
     pub background: Option<String>,
+    /// `logical`, `physical` or `sorted`.
+    pub arrangement: Option<String>,
     /// With `select`: pick out the weights of that tensor between these two values.
     pub highlight: Option<(f32, f32)>,
     /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
@@ -267,6 +311,13 @@ impl App {
         }
         if app.options.columns {
             app.settings.view.columns = true;
+        }
+        if let Some(a) = &app.options.arrangement {
+            app.settings.view.arrangement = match a.as_str() {
+                "physical" => Arrangement::Physical,
+                "sorted" => Arrangement::Sorted,
+                _ => Arrangement::Logical,
+            };
         }
         if let Some(b) = &app.options.background {
             app.settings.view.background = match b.as_str() {
@@ -706,6 +757,15 @@ impl eframe::App for App {
                     if expanded { runner.ui(ui, doc) } else { runner.handle(ui) }
                 });
             }
+        }
+        if let Some(doc) = &mut self.doc
+            && doc.arrangement != self.settings.view.arrangement
+        {
+            doc.rearrange(self.settings.view.arrangement);
+            let fit = self.canvas.fit_tensor.take();
+            self.canvas.clear();
+            self.scene.clear();
+            self.canvas.fit_tensor = fit;
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
             Some(doc) if self.settings.view.columns => self.scene.show(

@@ -1,7 +1,9 @@
 //! Placing every tensor on one canvas. World units are weights: a tensor of `rows × cols`
 //! occupies a rectangle `cols` wide and `rows` tall.
 
+use crate::pyramid::ALL;
 use crate::source::Model;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Default)]
 pub struct Rect64 {
@@ -57,19 +59,68 @@ pub struct Layout {
     pub bands: Vec<Vec<Band>>,
     pub groups: Vec<Group>,
     pub bounds: Rect64,
+    /// The width every tensor's weights are wrapped to; 0 when tensors keep their shape.
+    pub wrap: u32,
+    /// The rectangle of all weights in order of value and the width of its rows, when that is
+    /// what is laid out. It is drawn as the tensor [`ALL`].
+    pub all: Option<(Band, u32)>,
+}
+
+/// Where the weights are placed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Arrangement {
+    /// Every tensor in its own shape, grouped by block.
+    #[default]
+    Logical,
+    /// One rectangle of all weights in the order they have in the file.
+    Physical,
+    /// One rectangle of all weights in order of value.
+    Sorted,
+}
+
+impl Arrangement {
+    pub const ALL: [Arrangement; 3] = [Arrangement::Logical, Arrangement::Physical, Arrangement::Sorted];
+    pub fn label(self) -> &'static str {
+        match self {
+            Arrangement::Logical => "Logical",
+            Arrangement::Physical => "Physical",
+            Arrangement::Sorted => "Sorted by value",
+        }
+    }
 }
 
 impl Layout {
+    /// The rectangle of a tensor, or of [`ALL`].
+    pub fn rect(&self, tensor: u32) -> Option<Rect64> {
+        match &self.all {
+            Some((band, _)) if tensor == ALL => Some(band.rect),
+            _ => self.rects.get(tensor as usize).copied().flatten(),
+        }
+    }
+
+    /// The bands of a tensor, or of [`ALL`].
+    pub fn bands_of(&self, tensor: u32) -> &[Band] {
+        match &self.all {
+            Some((band, _)) if tensor == ALL => std::slice::from_ref(band),
+            _ => self.bands.get(tensor as usize).map_or(&[], Vec::as_slice),
+        }
+    }
+
     /// The tensor under a world position.
     pub fn tensor_at(&self, x: f64, y: f64) -> Option<u32> {
         let group = self.groups.iter().find(|g| g.rect.contains(x, y))?;
-        group.tensors.iter().copied().find(|&t| self.rects[t as usize].is_some_and(|r| r.contains(x, y)))
+        // Where every tensor is as wide as the group they are stacked in order.
+        if self.wrap > 0 {
+            let i = group.tensors.partition_point(|&t| self.rect(t).is_some_and(|r| r.bottom() <= y));
+            return group.tensors.get(i).copied().filter(|&t| self.rect(t).is_some_and(|r| r.contains(x, y)));
+        }
+        group.tensors.iter().copied().find(|&t| self.rect(t).is_some_and(|r| r.contains(x, y)))
     }
 
     /// The tensor, row and column under a world position.
     pub fn hit(&self, x: f64, y: f64) -> Option<(u32, u64, u64)> {
         let t = self.tensor_at(x, y)?;
-        let band = self.bands[t as usize].iter().find(|b| b.rect.contains(x, y))?;
+        let band = self.bands_of(t).iter().find(|b| b.rect.contains(x, y))?;
         let row = band.row0 + ((y - band.rect.y) as u64).min(band.rows.saturating_sub(1));
         let col = ((x - band.rect.x) as u64).min((band.rect.w as u64).saturating_sub(1));
         Some((t, row, col))
@@ -253,13 +304,86 @@ pub fn layout(model: &Model) -> Layout {
                 .collect()
         })
         .collect();
-    Layout { rects, bands, groups, bounds: bounds.unwrap_or_default() }
+    Layout { rects, bands, groups, bounds: bounds.unwrap_or_default(), wrap: 0, all: None }
+}
+
+/// The width of one rectangle that holds `total` weights: a multiple of three, so that RGB
+/// triples fill it.
+fn width_for(total: u64) -> u64 {
+    ((total as f64 * ASPECT).sqrt().ceil() as u64).div_ceil(3).max(1) * 3
+}
+
+/// Lays the model out in one of the three arrangements.
+pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
+    let n = model.tensors.len();
+    match arrangement {
+        Arrangement::Logical => layout(model),
+        Arrangement::Physical => {
+            // In the order of the file. Every tensor starts a new row, so the last row of
+            // each is only partly filled.
+            let mut order: Vec<u32> = (0..n as u32).filter(|&t| model.tensors[t as usize].count > 0).collect();
+            order.sort_by_key(|&t| (model.tensors[t as usize].file, model.tensors[t as usize].offset));
+            let total: u64 = order.iter().map(|&t| model.tensors[t as usize].count).sum();
+            let width = width_for(total).min(u32::MAX as u64 / 3 * 3);
+            let mut out =
+                Layout { rects: vec![None; n], bands: vec![Vec::new(); n], wrap: width as u32, ..Layout::default() };
+            let mut y = 0u64;
+            for &t in &order {
+                let rows = model.tensors[t as usize].count.div_ceil(width);
+                let rect = Rect64 { x: 0.0, y: y as f64, w: width as f64, h: rows as f64 };
+                out.rects[t as usize] = Some(rect);
+                out.bands[t as usize] = vec![Band { rect, row0: 0, rows }];
+                y += rows;
+            }
+            out.bounds = Rect64 { x: 0.0, y: 0.0, w: width as f64, h: y as f64 };
+            out.groups = vec![Group { label: "all tensors, in file order".into(), tensors: order, rect: out.bounds }];
+            out
+        }
+        Arrangement::Sorted => {
+            let total: u64 = model.tensors.iter().filter(|t| t.drawable()).map(|t| t.count).sum();
+            let width = width_for(total).min(u32::MAX as u64 / 3 * 3);
+            let rows = total.div_ceil(width);
+            let rect = Rect64 { x: 0.0, y: 0.0, w: width as f64, h: rows as f64 };
+            Layout {
+                rects: vec![None; n],
+                bands: vec![Vec::new(); n],
+                groups: vec![Group { label: "all weights, sorted by value".into(), tensors: vec![ALL], rect }],
+                bounds: rect,
+                wrap: 0,
+                all: Some((Band { rect, row0: 0, rows }, width as u32)),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::source::{DType, TensorMeta};
+
+    #[test]
+    fn physical_and_sorted_are_one_rectangle() {
+        use crate::source::{DType, TensorMeta};
+        let t =
+            |name: &str, shape: &[u64], offset| TensorMeta::new(name.into(), shape.to_vec(), DType::F32, 0, offset, 0);
+        // Out of file order on purpose.
+        let tensors = vec![t("b", &[100, 30], 4000), t("a", &[1000], 0)];
+        let model = Model { files: vec![], tensors, metadata: vec![], format: "test" };
+        let p = arrange(&model, Arrangement::Physical);
+        let w = p.wrap as u64;
+        assert_eq!((w % 3, p.groups[0].tensors.clone()), (0, vec![1, 0]));
+        let (a, b) = (p.rect(1).unwrap(), p.rect(0).unwrap());
+        assert_eq!((a.y, a.h, b.y, b.h), (0.0, 1000u64.div_ceil(w) as f64, a.h, 3000u64.div_ceil(w) as f64));
+        assert_eq!(p.tensor_at(1.0, a.h + 0.5), Some(0));
+        assert_eq!(p.hit(2.0, 1.5), Some((1, 1, 2)));
+
+        let s = arrange(&model, Arrangement::Sorted);
+        let (band, width) = s.all.unwrap();
+        assert_eq!(band.rows, 4000u64.div_ceil(width as u64));
+        assert_eq!(s.tensor_at(1.0, 1.0), Some(ALL));
+        assert_eq!(s.bands_of(ALL).len(), 1);
+        assert!(s.rect(0).is_none() && s.bands_of(0).is_empty());
+    }
 
     #[test]
     fn block_names() {

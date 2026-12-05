@@ -8,7 +8,7 @@
 
 use super::build::BuiltPyramid;
 use super::stats::{LevelAccum, LevelStats};
-use super::tile::{Planes, TILE, Texel, Tile, TileData, ViewMode};
+use super::tile::{Planes, TILE, Texel, Tile, TileData, View};
 use crate::source::{Model, TensorMeta};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -53,8 +53,8 @@ pub struct PyramidFile {
     pub levels: Vec<LevelStats>,
     pub top: Texel,
     index: HashMap<(u8, u32, u32), TileEntry>,
-    rows: u64,
-    cols: u64,
+    pub rows: u64,
+    pub cols: u64,
     blob_start: u64,
     file: Mutex<File>,
 }
@@ -231,12 +231,8 @@ pub fn model_cache_dir(root: &Path, model: &Model) -> PathBuf {
 /// Cache file of one tensor view inside [`model_cache_dir`].
 /// For [`ViewMode::Diff`], `minus` is the cache directory of the other model and the tensor
 /// that is subtracted.
-pub fn pyramid_path(
-    model_dir: &Path,
-    meta: &TensorMeta,
-    mode: ViewMode,
-    minus: Option<(&Path, &TensorMeta)>,
-) -> PathBuf {
+pub fn pyramid_path(model_dir: &Path, meta: &TensorMeta, view: View, minus: Option<(&Path, &TensorMeta)>) -> PathBuf {
+    let mode = view.mode;
     fn identity(h: &mut blake3::Hasher, meta: &TensorMeta) {
         h.update(meta.name.as_bytes());
         h.update(&(meta.file as u64).to_le_bytes());
@@ -252,9 +248,25 @@ pub fn pyramid_path(
     h.update(&[super::tile::STORED_LEVEL]);
     identity(&mut h, meta);
     h.update(format!("{mode:?}").as_bytes());
+    if view.wrap > 0 {
+        h.update(&view.wrap.to_le_bytes());
+    }
     if let Some((dir, other)) = minus {
         h.update(dir.to_string_lossy().as_bytes());
         identity(&mut h, other);
+    }
+    model_dir.join(format!("{}.pyr", &h.finalize().to_hex()[..24]))
+}
+
+/// Cache file of the weights of the whole model in order of value. For [`ViewMode::Diff`],
+/// `minus` is the cache directory of the other model.
+pub fn sorted_path(model_dir: &Path, view: View, minus: Option<&Path>) -> PathBuf {
+    let mut h = blake3::Hasher::new();
+    h.update(&CACHE_VERSION.to_le_bytes());
+    h.update(&[super::tile::STORED_LEVEL]);
+    h.update(format!("sorted {:?} {}", view.mode, view.wrap).as_bytes());
+    if let Some(dir) = minus {
+        h.update(dir.to_string_lossy().as_bytes());
     }
     model_dir.join(format!("{}.pyr", &h.finalize().to_hex()[..24]))
 }
@@ -277,6 +289,7 @@ pub fn cache_size(root: &Path) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pyramid::ViewMode;
     use crate::pyramid::build::{build_pyramid, test_util::model_from_f32};
     use crate::pyramid::tile::View;
 
@@ -284,10 +297,10 @@ mod tests {
     fn write_then_read_back() {
         let values: Vec<f32> = (0..300 * 700).map(|i| ((i * 31) % 97) as f32 - 48.0).collect();
         let (_tmp, model) = model_from_f32(&[300, 700], &values);
-        let view = View { tensor: 0, mode: ViewMode::Scalar };
+        let view = View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 };
         let built = build_pyramid(&model, None, view, &|| false).unwrap().unwrap();
         let dir = tempfile::tempdir().unwrap();
-        let path = pyramid_path(dir.path(), &model.tensors[0], view.mode, None);
+        let path = pyramid_path(dir.path(), &model.tensors[0], view, None);
         write(&path, &built).unwrap();
 
         let file = PyramidFile::open(&path).unwrap();
@@ -309,7 +322,7 @@ mod tests {
         let mut values: Vec<f32> = (0..5000).map(|i| i as f32).collect();
         values[77] = f32::NAN;
         let (_tmp, model) = model_from_f32(&[5000], &values);
-        let view = View { tensor: 0, mode: ViewMode::Scalar };
+        let view = View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 };
         let built = build_pyramid(&model, None, view, &|| false).unwrap().unwrap();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("v.pyr");

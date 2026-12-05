@@ -4,17 +4,18 @@
 //! The caller (the UI) never touches the model file. Each frame it calls [`TileStore::get`]
 //! for the tiles it wants to draw and [`TileStore::set_wanted`] with those it is missing.
 
-use super::build::{Activations, Reader, Reference, build_direct, build_preview, build_pyramid};
+use super::build::{Activations, Reader, Reference, build_direct, build_preview, build_pyramid_with};
 use super::disk::{self, PyramidFile};
+use super::sorted::Sorted;
 use super::stats::{TensorStats, sample_stats_with};
-use super::tile::{Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode};
+use super::tile::{ALL, Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode};
 use crate::source::Model;
 use anyhow::{Context, Result};
 use lru::LruCache;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
@@ -64,11 +65,16 @@ struct Inner {
     /// Cache directory of the reference model; part of the identity of difference pyramids.
     reference_dir: PathBuf,
     shared: Mutex<Shared>,
+    /// All weights in order of value, per whole view mode; `None` while they are being sorted.
+    sorted: Mutex<HashMap<ViewMode, Option<Arc<Sorted>>>>,
+    /// One sort at a time.
+    sorting: Mutex<()>,
+    /// The width tensors are wrapped to in the views that are built in the background.
+    wrap: AtomicU32,
     wake: Condvar,
     tiles: Mutex<TileCache>,
     shutdown: AtomicBool,
     background: AtomicBool,
-    built: AtomicU64,
     stats_done: AtomicU64,
     stats_version: AtomicU64,
     drawable: u64,
@@ -92,7 +98,7 @@ pub struct TileStore {
 
 /// The view whose statistics colour `view`: RGB channels share those of the plain values.
 fn stats_key(view: View) -> View {
-    View { tensor: view.tensor, mode: view.mode.whole() }
+    View { mode: view.mode.whole(), ..view }
 }
 
 impl TileStore {
@@ -120,11 +126,13 @@ impl TileStore {
             cache_dir,
             reference_dir,
             shared: Mutex::new(Shared::default()),
+            sorted: Mutex::new(HashMap::new()),
+            sorting: Mutex::new(()),
+            wrap: AtomicU32::new(0),
             wake: Condvar::new(),
             tiles: Mutex::new(TileCache { lru: LruCache::unbounded(), bytes: 0 }),
             shutdown: AtomicBool::new(false),
             background: AtomicBool::new(true),
-            built: AtomicU64::new(0),
             stats_done: AtomicU64::new(0),
             stats_version: AtomicU64::new(0),
             drawable,
@@ -203,8 +211,44 @@ impl TileStore {
     }
 
     /// Statistics of what `mode` shows of a tensor.
-    pub fn stats(&self, tensor: u32, mode: ViewMode) -> Option<Arc<TensorStats>> {
-        self.inner.shared.lock().unwrap().stats.get(&stats_key(View { tensor, mode })).cloned()
+    pub fn stats(&self, view: View) -> Option<Arc<TensorStats>> {
+        self.inner.shared.lock().unwrap().stats.get(&stats_key(view)).cloned()
+    }
+
+    /// Sets the width tensors are wrapped to in the views built in the background.
+    pub fn set_wrap(&self, wrap: u32) {
+        if self.inner.wrap.swap(wrap, Ordering::Relaxed) != wrap {
+            self.inner.shared.lock().unwrap().background_cursor = 0;
+            self.inner.wake.notify_all();
+        }
+    }
+
+    /// The geometry of a view of [`ALL`], and whether it can be read yet. Starts the sort if
+    /// nobody has. While the contributions of a new token are being sorted, the geometry is
+    /// that of an earlier token, to keep its picture in place.
+    pub fn sorted_geom(&self, view: View) -> Option<(Geom, bool)> {
+        let key = view.mode.whole();
+        let mut map = self.inner.sorted.lock().unwrap();
+        match map.get(&key) {
+            Some(Some(s)) => return Some((Geom::flat(s.count, view.mode, view.wrap), true)),
+            Some(None) => {}
+            None => {
+                map.insert(key, None);
+                let inner = self.inner.clone();
+                std::thread::Builder::new()
+                    .name("sorter".into())
+                    .spawn(move || inner.sort(key))
+                    .expect("cannot start the sorting thread");
+            }
+        }
+        key.epoch()?;
+        let earlier = map.iter().find_map(|(k, s)| s.as_ref().filter(|_| k.epoch().is_some()))?;
+        Some((Geom::flat(earlier.count, view.mode, view.wrap), false))
+    }
+
+    /// The weight of one rank in a view of [`ALL`].
+    pub fn sorted_value(&self, mode: ViewMode, rank: u64) -> Option<f32> {
+        self.inner.sorted.lock().unwrap().get(&mode.whole())?.as_ref()?.value(rank)
     }
 
     /// Changes whenever the statistics of any tensor change.
@@ -222,10 +266,14 @@ impl TileStore {
     }
 
     pub fn progress(&self) -> Progress {
+        let wrap = self.inner.wrap.load(Ordering::Relaxed);
+        let ours = |v: &View| v.mode == ViewMode::Scalar && v.wrap == wrap && v.tensor != ALL;
+        let s = self.inner.shared.lock().unwrap();
+        let built = s.views.iter().filter(|(v, state)| ours(v) && matches!(state, ViewState::Built(_))).count();
         Progress {
             total: self.inner.drawable,
             stats_done: self.inner.stats_done.load(Ordering::Relaxed),
-            built: self.inner.built.load(Ordering::Relaxed),
+            built: built as u64,
         }
     }
 
@@ -338,7 +386,47 @@ impl Inner {
         self.activations.lock().unwrap().as_ref().is_none_or(|a| a.epoch != epoch)
     }
 
+    /// Sorts all weights that `mode` shows, for views of [`ALL`].
+    fn sort(&self, mode: ViewMode) {
+        let _one = self.sorting.lock().unwrap();
+        let plain = View { tensor: ALL, mode, wrap: 0 };
+        if self.stopping() || self.outdated(plain) {
+            self.sorted.lock().unwrap().remove(&mode);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let activations = self.activations.lock().unwrap().clone();
+        let takes_part = |t: usize| match mode {
+            ViewMode::Codes => self.model.tensors[t].dtype.is_quantized(),
+            ViewMode::Diff => self.reference.as_ref().is_some_and(|r| r.pairs[t].is_ok()),
+            ViewMode::Contrib(_) => activations.as_ref().is_some_and(|a| a.scales.get(t).is_some_and(Option::is_some)),
+            _ => true,
+        };
+        let tensors: Vec<(u32, u64)> = (0..self.model.tensors.len())
+            .filter(|&t| self.model.tensors[t].drawable() && takes_part(t))
+            .map(|t| (t as u32, self.model.tensors[t].count))
+            .collect();
+        let make = |tensor: u32| self.reader(View { tensor, ..plain });
+        let cancel = || self.stopping() || self.outdated(plain);
+        let sorted = Sorted::build(&tensors, &make, &cancel);
+        let mut map = self.sorted.lock().unwrap();
+        if cancel() {
+            map.remove(&mode);
+        } else {
+            log::info!("sorted {} weights ({mode:?}) in {:.1} s", sorted.count, started.elapsed().as_secs_f32());
+            // Only the newest token's contributions are kept.
+            map.retain(|k, _| k.epoch().is_none());
+            map.insert(mode, Some(Arc::new(sorted)));
+        }
+        drop(map);
+        (self.repaint)();
+    }
+
     fn reader(&self, view: View) -> Result<Reader<'_>> {
+        if view.tensor == ALL {
+            let sorted = self.sorted.lock().unwrap().get(&view.mode.whole()).cloned().flatten();
+            return Ok(Reader::sorted(sorted.context("the weights are not sorted yet")?, view));
+        }
         if let Some(epoch) = view.mode.epoch() {
             let current = self.activations.lock().unwrap().clone().filter(|a| a.epoch == epoch);
             let scale = current
@@ -384,7 +472,7 @@ impl Inner {
         // A finished build may have stored exact statistics meanwhile; keep those.
         s.stats.entry(key).or_insert_with(|| Arc::new(stats));
         self.stats_version.fetch_add(1, Ordering::Relaxed);
-        if key.mode == ViewMode::Scalar {
+        if key == (View { tensor: key.tensor, mode: ViewMode::Scalar, wrap: 0 }) && key.tensor != ALL {
             self.stats_done.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -395,7 +483,7 @@ impl Inner {
             (0..self.model.tensors.len() as u32).filter(|&i| self.model.tensors[i as usize].drawable()).collect();
         drawable.par_iter().for_each(|&t| {
             if !self.stopping() {
-                self.ensure_stats(View { tensor: t, mode: ViewMode::Scalar });
+                self.ensure_stats(View { tensor: t, mode: ViewMode::Scalar, wrap: 0 });
                 (self.repaint)();
             }
         });
@@ -443,12 +531,6 @@ impl Inner {
                     s.views.insert(view, ViewState::Failed);
                 }
             }
-            if view.mode == ViewMode::Scalar {
-                let built = self.built.fetch_add(1, Ordering::Relaxed) + 1;
-                if built == self.drawable {
-                    log::info!("all {built} tensor pyramids ready after {:.1} s", self.started.elapsed().as_secs_f32());
-                }
-            }
             drop(s);
             // Drop the sampled tiles of this view so that they are replaced by exact ones.
             let mut c = self.tiles.lock().unwrap();
@@ -477,7 +559,7 @@ impl Inner {
         while s.background_cursor < self.model.tensors.len() {
             let i = s.background_cursor;
             s.background_cursor += 1;
-            let v = View { tensor: i as u32, mode: ViewMode::Scalar };
+            let v = View { tensor: i as u32, mode: ViewMode::Scalar, wrap: self.wrap.load(Ordering::Relaxed) };
             if self.model.tensors[i].drawable() && !s.views.contains_key(&v) {
                 return Some(v);
             }
@@ -486,24 +568,37 @@ impl Inner {
     }
 
     fn load_or_build(&self, view: View) -> Result<Option<Arc<PyramidFile>>> {
-        let meta = &self.model.tensors[view.tensor as usize];
-        let geom = Geom::new(meta, view.mode);
+        let geom = self.reader(view)?.geom;
         if geom.is_empty() || geom.max_level() < STORED_LEVEL {
             return Ok(None);
         }
+        let cancel = || self.stopping();
+        if view.tensor == ALL {
+            let minus = (view.mode.whole() == ViewMode::Diff).then_some(self.reference_dir.as_path());
+            let path = disk::sorted_path(&self.cache_dir, view, minus);
+            // The file is from an earlier sort of the same weights, unless it has another size.
+            if let Ok(p) = PyramidFile::open(&path)
+                && (p.rows, p.cols) == (geom.rows, geom.cols)
+            {
+                return Ok(Some(Arc::new(p)));
+            }
+            let Some(built) = build_pyramid_with(geom, &|| self.reader(view), &cancel)? else { return Ok(None) };
+            disk::write(&path, &built)?;
+            return Ok(Some(Arc::new(PyramidFile::open(&path)?)));
+        }
+        let meta = &self.model.tensors[view.tensor as usize];
         let minus = match (view.mode.whole(), &self.reference) {
             (ViewMode::Diff, Some(r)) => r.meta(view.tensor).map(|other| (self.reference_dir.as_path(), other)),
             _ => None,
         };
-        let path = disk::pyramid_path(&self.cache_dir, meta, view.mode, minus);
+        let path = disk::pyramid_path(&self.cache_dir, meta, view, minus);
         if path.exists() {
             match PyramidFile::open(&path) {
                 Ok(p) => return Ok(Some(Arc::new(p))),
                 Err(e) => log::warn!("ignoring unreadable cache file {}: {e:#}", path.display()),
             }
         }
-        let cancel = || self.stopping();
-        let Some(built) = build_pyramid(&self.model, self.reference.as_ref(), view, &cancel)? else { return Ok(None) };
+        let Some(built) = build_pyramid_with(geom, &|| self.reader(view), &cancel)? else { return Ok(None) };
         disk::write(&path, &built)?;
         Ok(Some(Arc::new(PyramidFile::open(&path)?)))
     }
@@ -532,7 +627,7 @@ mod tests {
         let (_tmp, model) = model_from_f32(&[500, 400], &values);
         let model = Arc::new(model);
         let cache = tempfile::tempdir().unwrap();
-        let view = View { tensor: 0, mode: ViewMode::Scalar };
+        let view = View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 };
 
         let store = TileStore::new(model.clone(), cache.path().to_owned(), Box::new(|| {}));
         let k0 = TileKey { view, level: 0, tx: 1, ty: 1 };
@@ -549,7 +644,7 @@ mod tests {
             store.get(top).filter(|t| !t.preview)
         });
         assert_eq!(exact.texel(0, 0).n, 500 * 400);
-        let stats = store.stats(0, ViewMode::Scalar).unwrap();
+        let stats = store.stats(view).unwrap();
         assert!(stats.exact);
         assert_eq!(stats.min, -1.0);
         assert_eq!(store.progress().built, 1);
@@ -576,7 +671,7 @@ mod tests {
         let store =
             TileStore::with_reference(Arc::new(ma), Some(Arc::new(mb)), cache.path().to_owned(), Box::new(|| {}));
         assert_eq!(store.reference().unwrap().paired(), 1);
-        let view = View { tensor: 0, mode: ViewMode::Diff };
+        let view = View { tensor: 0, mode: ViewMode::Diff, wrap: 0 };
         let k0 = TileKey { view, level: 0, tx: 0, ty: 0 };
         let top = TileKey { view, level: 9, tx: 0, ty: 0 };
         store.set_wanted(vec![k0, top], vec![view]);
@@ -591,10 +686,10 @@ mod tests {
         let t = exact.texel(0, 0);
         assert_eq!((t.min, t.max, t.n), (0.0, 2.0, n as u32));
         assert!((t.mean - 2.0 / 300.0).abs() < 1e-6);
-        let stats = store.stats(0, ViewMode::Diff).unwrap();
+        let stats = store.stats(View { tensor: 0, mode: ViewMode::Diff, wrap: 0 }).unwrap();
         assert!(stats.exact && stats.max == 2.0);
         // The plain view of the same tensor is unaffected.
-        let plain = TileKey { view: View { tensor: 0, mode: ViewMode::Scalar }, level: 0, tx: 0, ty: 0 };
+        let plain = TileKey { view: View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 }, level: 0, tx: 0, ty: 0 };
         store.set_wanted(vec![plain], vec![]);
         assert_eq!(wait_for(|| store.get(plain)).texel(3, 5).mean, a[5 * 200 + 3]);
     }
@@ -607,7 +702,7 @@ mod tests {
         let store =
             TileStore::with_reference(Arc::new(ma), Some(Arc::new(mb)), cache.path().to_owned(), Box::new(|| {}));
         assert_eq!(store.reference().unwrap().pairs[0], Err("shape differs"));
-        let key = TileKey { view: View { tensor: 0, mode: ViewMode::Diff }, level: 0, tx: 0, ty: 0 };
+        let key = TileKey { view: View { tensor: 0, mode: ViewMode::Diff, wrap: 0 }, level: 0, tx: 0, ty: 0 };
         store.set_wanted(vec![key], vec![]);
         wait_for(|| store.failed(key).then_some(()));
     }
@@ -622,7 +717,8 @@ mod tests {
         let x: Vec<f32> = (0..30).map(|j| j as f32 * 0.5).collect();
         let tile = |epoch: u32, scale: Scale| {
             store.set_activations(Some(Arc::new(Activations { epoch, scales: vec![Some(scale)] })));
-            let key = TileKey { view: View { tensor: 0, mode: ViewMode::Contrib(epoch) }, level: 0, tx: 0, ty: 0 };
+            let key =
+                TileKey { view: View { tensor: 0, mode: ViewMode::Contrib(epoch), wrap: 0 }, level: 0, tx: 0, ty: 0 };
             wait_for(|| {
                 store.set_wanted(vec![key], vec![]);
                 store.get(key)
@@ -632,12 +728,12 @@ mod tests {
         for (r, c) in [(0u32, 0u32), (3, 7), (39, 29)] {
             assert_eq!(t.texel(c, r).mean, values[(r * 30 + c) as usize] * x[c as usize]);
         }
-        assert!(store.stats(0, ViewMode::Contrib(1)).is_some());
+        assert!(store.stats(View { tensor: 0, mode: ViewMode::Contrib(1), wrap: 0 }).is_some());
         // A lookup keeps one row and zeroes the rest; the earlier activations are forgotten.
         let t = tile(2, Scale::Row(5));
         assert_eq!((t.texel(4, 5).mean, t.texel(4, 6).mean), (values[5 * 30 + 4], 0.0));
-        assert!(store.stats(0, ViewMode::Contrib(1)).is_none());
-        let old = TileKey { view: View { tensor: 0, mode: ViewMode::Contrib(1) }, level: 0, tx: 0, ty: 0 };
+        assert!(store.stats(View { tensor: 0, mode: ViewMode::Contrib(1), wrap: 0 }).is_none());
+        let old = TileKey { view: View { tensor: 0, mode: ViewMode::Contrib(1), wrap: 0 }, level: 0, tx: 0, ty: 0 };
         assert!(store.get(old).is_none());
     }
 
@@ -646,8 +742,37 @@ mod tests {
         let (_tmp, model) = model_from_f32(&[4, 4], &[0.5; 16]);
         let cache = tempfile::tempdir().unwrap();
         let store = TileStore::new(Arc::new(model), cache.path().to_owned(), Box::new(|| {}));
-        let bogus = TileKey { view: View { tensor: 0, mode: ViewMode::Scalar }, level: 0, tx: 9, ty: 9 };
+        let bogus = TileKey { view: View { tensor: 0, mode: ViewMode::Scalar, wrap: 0 }, level: 0, tx: 9, ty: 9 };
         store.set_wanted(vec![bogus], vec![]);
         wait_for(|| store.failed(bogus).then_some(()));
+    }
+    #[test]
+    fn wraps_tensors_and_sorts_all_weights() {
+        let values: Vec<f32> = (0..500 * 400).map(|i| ((i * 13) % 101) as f32 / 50.0 - 1.0).collect();
+        let (_tmp, model) = model_from_f32(&[500, 400], &values);
+        let cache = tempfile::tempdir().unwrap();
+        let store = TileStore::new(Arc::new(model), cache.path().to_owned(), Box::new(|| {}));
+        let tile = |view| {
+            let key = TileKey { view, level: 0, tx: 0, ty: 0 };
+            wait_for(|| {
+                store.set_wanted(vec![key], vec![]);
+                store.get(key)
+            })
+        };
+
+        // Rows of 300 instead of 400: the second row starts at weight 300.
+        let wrapped = tile(View { tensor: 0, mode: ViewMode::Scalar, wrap: 300 });
+        assert_eq!(wrapped.texel(7, 1).mean, values[307]);
+        assert!(store.stats(View { tensor: 0, mode: ViewMode::Scalar, wrap: 300 }).is_some());
+
+        let all = View { tensor: ALL, mode: ViewMode::Scalar, wrap: 300 };
+        let (geom, _) = wait_for(|| store.sorted_geom(all).filter(|g| g.1));
+        assert_eq!((geom.count, geom.rows, geom.cols), (200_000, 667, 300));
+        let sorted = tile(all);
+        assert_eq!(sorted.texel(0, 0).mean, -1.0);
+        let row: Vec<f32> = (0..256).map(|x| sorted.texel(x, 200).mean).collect();
+        assert!(row.windows(2).all(|w| w[0] <= w[1]));
+        assert_eq!(store.sorted_value(ViewMode::Scalar, 199_999), Some(1.0));
+        assert_eq!(store.sorted_value(ViewMode::Scalar, 0), Some(-1.0));
     }
 }

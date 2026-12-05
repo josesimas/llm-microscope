@@ -10,7 +10,7 @@ use super::canvas::{Canvas, FrameInfo, ViewSettings, activation, views_for};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
-use llm_microscope::pyramid::{Geom, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View};
+use llm_microscope::pyramid::{ALL, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -582,7 +582,7 @@ impl Scene {
             }
         }
         if response.clicked() {
-            *selected = canvas.hover.as_ref().map(|h| h.tensor);
+            *selected = canvas.hover.as_ref().map(|h| h.tensor).filter(|&t| t != ALL);
         }
         if response.double_clicked() {
             match canvas.hover.as_ref() {
@@ -613,39 +613,51 @@ impl Scene {
         // Per tile drawn: where it is and which columns.
         let mut draws: Vec<([f32; 4], Key)> = Vec::new();
         let mut named: Vec<u32> = Vec::new();
+        let mut sorting = false;
 
         for group in &doc.layout.groups {
             if !group.rect.intersects(&reach) {
                 continue;
             }
             for &tensor in &group.tensors {
-                let Some(wr) = doc.layout.rects[tensor as usize] else { continue };
+                let Some(wr) = doc.layout.rect(tensor) else { continue };
                 if !wr.intersects(&reach) {
                     continue;
                 }
-                let meta = &doc.model.tensors[tensor as usize];
+                let meta = doc.model.tensors.get(tensor as usize);
                 named.push(tensor);
-                if !meta.drawable() {
-                    continue;
-                }
-                if mapping.display == Display::Contribution && activation(doc, tensor).is_none() {
-                    continue;
-                }
-                if mapping.display == Display::Diff
-                    && let Some(Err(_)) = doc.store.reference().map(|r| r.pairs[tensor as usize])
-                {
-                    continue;
+                if let Some(meta) = meta {
+                    if !meta.drawable() {
+                        continue;
+                    }
+                    if mapping.display == Display::Contribution && activation(doc, tensor).is_none() {
+                        continue;
+                    }
+                    if mapping.display == Display::Diff
+                        && let Some(Err(_)) = doc.store.reference().map(|r| r.pairs[tensor as usize])
+                    {
+                        continue;
+                    }
                 }
                 let (views, nviews) = views_for(mapping.display, rgb, tensor, doc);
                 let views = &views[..nviews];
-                let geom = Geom::new(meta, views[0].mode);
+                // `ready` is false while all weights are still being put in order.
+                let Some((geom, ready)) = doc.geom(views[0]) else {
+                    info.missing_tiles += 1;
+                    sorting = true;
+                    continue;
+                };
                 if geom.is_empty() {
                     continue;
                 }
+                if !ready {
+                    info.missing_tiles += 1;
+                }
                 let highlight = canvas.highlight.filter(|h| h.tensor == tensor);
                 let stats: Option<Arc<TensorStats>> = match mapping.scope {
-                    Scope::Tensor => doc.store.stats(tensor, views[0].mode),
-                    Scope::Model => doc.pooled_stats(views[0].mode),
+                    _ if !ready => None,
+                    Scope::Model if meta.is_some() => doc.pooled_stats(views[0].mode),
+                    _ => doc.store.stats(views[0]),
                 };
                 // The level whose columns are COLUMN_PX to twice that wide at the centre.
                 let level =
@@ -658,7 +670,7 @@ impl Scene {
                 let tile_w = texel_w * TILE as f64;
                 let tile_h = texel_h * TILE as f64;
                 let (nx, ny) = geom.tiles(level);
-                for (band_index, band) in doc.layout.bands[tensor as usize].iter().enumerate() {
+                for (band_index, band) in doc.layout.bands_of(tensor).iter().enumerate() {
                     let wr = band.rect;
                     if !wr.intersects(&reach) {
                         continue;
@@ -686,7 +698,7 @@ impl Scene {
                             let keys = views.iter().map(|&view| TileKey { view, level, tx, ty });
                             let tiles: Vec<Arc<Tile>> = keys.clone().filter_map(|k| doc.store.get(k)).collect();
                             let complete = tiles.len() == views.len();
-                            if !complete && !keys.clone().any(|k| doc.store.failed(k)) {
+                            if !complete && ready && !keys.clone().any(|k| doc.store.failed(k)) {
                                 info.missing_tiles += 1;
                                 let dx = (wr.x + (tx as f64 + 0.5) * tile_w - canvas.camera.cx) * zoom;
                                 let dy = (origin_y + (ty as f64 + 0.5) * tile_h - canvas.camera.cy) * zoom;
@@ -818,6 +830,16 @@ impl Scene {
             settings.background.text(),
         );
 
+        if sorting {
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "Sorting all weights by value…",
+                FontId::proportional(14.0),
+                settings.background.text(),
+            );
+        }
+
         // ---- names -------------------------------------------------------------------------
         if !settings.labels {
             return;
@@ -840,12 +862,10 @@ impl Scene {
         // Nearest first, so that when names would overlap the one in front is kept.
         let mut labels: Vec<(f32, egui::Pos2, String, bool)> = Vec::new();
         for &tensor in &named {
-            let Some(wr) = doc.layout.rects[tensor as usize] else { continue };
+            let Some(wr) = doc.layout.rect(tensor) else { continue };
             let Some((at, scale)) = place(wr.x + wr.w / 2.0, wr.y + wr.h / 2.0) else { continue };
             if wr.w as f32 * scale > 170.0 && wr.h as f32 * scale > 40.0 {
-                let meta = &doc.model.tensors[tensor as usize];
-                let text = format!("{}  ·  {}  ·  {}", meta.name, meta.shape_string(), meta.dtype.name());
-                labels.push((scale, at, text, *selected == Some(tensor)));
+                labels.push((scale, at, doc.title(tensor), *selected == Some(tensor)));
             }
         }
         for group in &doc.layout.groups {
