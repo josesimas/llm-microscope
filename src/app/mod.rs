@@ -204,10 +204,12 @@ impl App {
         if let Some(c) = &options.colormap {
             settings.mapping.colormap = match c.as_str() {
                 "bluered" => Colormap::BlueRed,
-                "viridis" => Colormap::Viridis,
-                "inferno" => Colormap::Inferno,
                 "rgb" => Colormap::Rgb,
-                _ => Colormap::Grey,
+                name => {
+                    let plain = |s: &str| s.to_lowercase().replace(|c: char| !c.is_ascii_alphanumeric(), "");
+                    let found = Colormap::ALL.into_iter().find(|m| plain(m.label()).starts_with(&plain(name)));
+                    found.unwrap_or(Colormap::Grey)
+                }
             };
         }
         let shot = options.screenshot.take().map(|path| Shot {

@@ -558,6 +558,11 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
         });
         ui.end_row();
 
+        ui.label("Brightness");
+        ui.add(egui::Slider::new(&mut m.brightness, 0.4..=2.5).logarithmic(true))
+            .on_hover_text("Lightens or darkens the whole picture, in the flat and the 3D view.");
+        ui.end_row();
+
         ui.label("Scale");
         ui.horizontal(|ui| {
             ui.selectable_value(&mut m.range, RangeMode::Sigma, "± σ")

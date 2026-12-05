@@ -24,7 +24,8 @@ Usage: llm-microscope [FILE] [options]
   --video MP4          with --prompt: save the walk through the tokens as a video, then quit
   --display MODE       values | rgb | codes | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
-  --colormap NAME      grey | bluered | viridis | inferno | rgb
+  --colormap NAME      grey | bluered | purple | brown | spectral | viridis | inferno | magma |
+                       plasma | cividis | turbo | hot | rgb
   --wait-build         with --screenshot: wait until all zoom levels are built
 ";
 

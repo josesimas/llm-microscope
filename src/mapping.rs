@@ -33,20 +33,50 @@ pub enum Colormap {
     BlueRed,
     Viridis,
     Inferno,
+    PurpleGreen,
+    BrownTeal,
+    Spectral,
+    Magma,
+    Plasma,
+    Cividis,
+    Turbo,
+    Hot,
     /// Three consecutive weights of a row become the red, green and blue of one pixel.
     /// Quantization codes, and tensors less than three columns wide, are drawn in grey.
     Rgb,
 }
 
 impl Colormap {
-    pub const ALL: [Colormap; 5] =
-        [Colormap::Grey, Colormap::BlueRed, Colormap::Viridis, Colormap::Inferno, Colormap::Rgb];
+    /// In the order they are offered: grey, the three with a neutral middle, then the rest.
+    pub const ALL: [Colormap; 13] = [
+        Colormap::Grey,
+        Colormap::BlueRed,
+        Colormap::PurpleGreen,
+        Colormap::BrownTeal,
+        Colormap::Spectral,
+        Colormap::Viridis,
+        Colormap::Inferno,
+        Colormap::Magma,
+        Colormap::Plasma,
+        Colormap::Cividis,
+        Colormap::Turbo,
+        Colormap::Hot,
+        Colormap::Rgb,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Colormap::Grey => "Grey",
             Colormap::BlueRed => "Blue – white – red",
             Colormap::Viridis => "Viridis",
             Colormap::Inferno => "Inferno",
+            Colormap::PurpleGreen => "Purple – white – green",
+            Colormap::BrownTeal => "Brown – white – teal",
+            Colormap::Spectral => "Spectral",
+            Colormap::Magma => "Magma",
+            Colormap::Plasma => "Plasma",
+            Colormap::Cividis => "Cividis",
+            Colormap::Turbo => "Turbo",
+            Colormap::Hot => "Hot",
             Colormap::Rgb => "RGB triples",
         }
     }
@@ -78,6 +108,7 @@ pub enum Scope {
 }
 
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Mapping {
     pub display: Display,
     pub aggregate: Aggregate,
@@ -88,6 +119,8 @@ pub struct Mapping {
     pub scope: Scope,
     /// Half-width of the colour scale in standard deviations, for [`RangeMode::Sigma`].
     pub sigmas: f32,
+    /// Lightens (above 1) or darkens (below 1) the whole picture.
+    pub brightness: f32,
 }
 
 impl Default for Mapping {
@@ -101,6 +134,7 @@ impl Default for Mapping {
             range: RangeMode::Sigma,
             scope: Scope::Tensor,
             sigmas: 3.0,
+            brightness: 1.0,
         }
     }
 }
@@ -216,7 +250,25 @@ impl Mapping {
                 }
             }
         }
+        self.brighten(&mut out);
         out
+    }
+
+    /// Applies [`Mapping::brightness`] to finished pixels. It bends the scale from dark to
+    /// light instead of multiplying, so that nothing is pushed to plain white or black.
+    fn brighten(&self, pixels: &mut [u8]) {
+        if self.brightness == 1.0 || self.brightness.is_nan() || self.brightness <= 0.0 {
+            return;
+        }
+        let mut table = [0u8; 256];
+        for (i, t) in table.iter_mut().enumerate() {
+            *t = ((i as f32 / 255.0).powf(1.0 / self.brightness) * 255.0 + 0.5) as u8;
+        }
+        for px in pixels.as_chunks_mut::<4>().0 {
+            for c in &mut px[..3] {
+                *c = table[*c as usize];
+            }
+        }
     }
 
     /// Height of each texel for the 3D view. Values that can be negative give −1 … 1 around
@@ -263,6 +315,7 @@ impl Mapping {
                 out[i..i + 4].copy_from_slice(&px);
             }
         }
+        self.brighten(&mut out);
         out
     }
 }
@@ -327,54 +380,65 @@ fn special(t: &Texel) -> Option<[u8; 4]> {
     }
 }
 
+/// Colours along a map from its low to its high end, as `RRGGBB`.
+fn stops(map: Colormap) -> &'static [u32] {
+    match map {
+        Colormap::Grey | Colormap::Rgb => &[0x000000, 0xffffff],
+        Colormap::BlueRed => &[0x162a85, 0x3b6fcc, 0x90b8eb, 0xf6f6f6, 0xf2a387, 0xcc453b, 0x800a14],
+        Colormap::PurpleGreen => &[
+            0x40004b, 0x762a83, 0x9970ab, 0xc2a5cf, 0xe7d4e8, 0xf7f7f7, 0xd9f0d3, 0xa6dba0, 0x5aae61, 0x1b7837,
+            0x00441b,
+        ],
+        Colormap::BrownTeal => &[
+            0x543005, 0x8c510a, 0xbf812d, 0xdfc27d, 0xf6e8c3, 0xf5f5f5, 0xc7eae5, 0x80cdc1, 0x35978f, 0x01665e,
+            0x003c30,
+        ],
+        Colormap::Spectral => &[
+            0x5e4fa2, 0x3288bd, 0x66c2a5, 0xabdda4, 0xe6f598, 0xffffbf, 0xfee08b, 0xfdae61, 0xf46d43, 0xd53e4f,
+            0x9e0142,
+        ],
+        Colormap::Viridis => &[
+            0x440154, 0x482475, 0x414487, 0x355f8d, 0x2a788e, 0x21918c, 0x22a884, 0x44bf70, 0x7ad151, 0xbddf26,
+            0xfde725,
+        ],
+        Colormap::Inferno => &[
+            0x000004, 0x160b39, 0x420a68, 0x6a176e, 0x932667, 0xbc3754, 0xdd513a, 0xf37819, 0xfca50a, 0xf6d746,
+            0xfcffa4,
+        ],
+        Colormap::Magma => &[
+            0x000004, 0x140e36, 0x3b0f70, 0x641a80, 0x8c2981, 0xb73779, 0xde4968, 0xf7705c, 0xfe9f6d, 0xfecf92,
+            0xfcfdbf,
+        ],
+        Colormap::Plasma => {
+            &[0x0d0887, 0x46039f, 0x7201a8, 0x9c179e, 0xbd3786, 0xd8576b, 0xed7953, 0xfb9f3a, 0xfdca26, 0xf0f921]
+        }
+        Colormap::Cividis => {
+            &[0x00224e, 0x123570, 0x3b496c, 0x575d6d, 0x707173, 0x8a8678, 0xa59c74, 0xc3b369, 0xe1cc55, 0xfee838]
+        }
+        Colormap::Turbo => &[
+            0x30123b, 0x4145ab, 0x4675ed, 0x39a2fc, 0x1bcfd4, 0x24eca6, 0x61fc6c, 0xa4fc3b, 0xd1e834, 0xf3c63a,
+            0xfe9b2d, 0xf36315, 0xd93806, 0xb11901, 0x7a0402,
+        ],
+        Colormap::Hot => &[0x000000, 0x8c0000, 0xff2a00, 0xffa000, 0xffe45c, 0xffffff],
+    }
+}
+
 /// The 256-entry colour table of a colour map.
 pub fn lut(map: Colormap) -> &'static [[u8; 3]; 256] {
-    static TABLES: OnceLock<[[[u8; 3]; 256]; 4]> = OnceLock::new();
+    static TABLES: OnceLock<Vec<[[u8; 3]; 256]>> = OnceLock::new();
     let tables = TABLES.get_or_init(|| {
-        let grey: &[[f32; 3]] = &[[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]];
-        let blue_red: &[[f32; 3]] = &[
-            [0.085, 0.165, 0.520],
-            [0.230, 0.435, 0.800],
-            [0.565, 0.720, 0.920],
-            [0.965, 0.965, 0.965],
-            [0.950, 0.640, 0.530],
-            [0.800, 0.270, 0.230],
-            [0.500, 0.040, 0.080],
-        ];
-        let viridis: &[[f32; 3]] = &[
-            [0.267, 0.005, 0.329],
-            [0.283, 0.141, 0.458],
-            [0.254, 0.265, 0.530],
-            [0.207, 0.372, 0.553],
-            [0.164, 0.471, 0.558],
-            [0.128, 0.567, 0.551],
-            [0.135, 0.659, 0.518],
-            [0.267, 0.749, 0.441],
-            [0.478, 0.821, 0.319],
-            [0.741, 0.873, 0.150],
-            [0.993, 0.906, 0.144],
-        ];
-        let inferno: &[[f32; 3]] = &[
-            [0.001, 0.000, 0.014],
-            [0.087, 0.045, 0.225],
-            [0.258, 0.039, 0.406],
-            [0.416, 0.090, 0.433],
-            [0.578, 0.148, 0.404],
-            [0.736, 0.216, 0.330],
-            [0.865, 0.317, 0.226],
-            [0.955, 0.469, 0.100],
-            [0.988, 0.645, 0.040],
-            [0.965, 0.834, 0.235],
-            [0.988, 0.998, 0.645],
-        ];
-        [ramp(grey), ramp(blue_red), ramp(viridis), ramp(inferno)]
+        Colormap::ALL
+            .iter()
+            .map(|&m| {
+                let floats: Vec<[f32; 3]> = stops(m)
+                    .iter()
+                    .map(|&c| [(c >> 16) as u8, (c >> 8) as u8, c as u8].map(|v| v as f32 / 255.0))
+                    .collect();
+                ramp(&floats)
+            })
+            .collect()
     });
-    &tables[match map {
-        Colormap::Grey | Colormap::Rgb => 0,
-        Colormap::BlueRed => 1,
-        Colormap::Viridis => 2,
-        Colormap::Inferno => 3,
-    }]
+    &tables[Colormap::ALL.iter().position(|&m| m == map).unwrap_or(0)]
 }
 
 fn ramp(stops: &[[f32; 3]]) -> [[u8; 3]; 256] {
@@ -582,6 +646,29 @@ mod tests {
         let spans = |min, max| Texel { mean: 0.0, min, max, mean_sq: 0.0, n: 8, flags: 0 };
         assert!(h.holds(&spans(-2.0, 0.6)) && h.holds(&spans(0.9, 5.0)));
         assert!(!h.holds(&spans(-2.0, 0.4)) && !h.holds(&spans(1.0, 5.0)));
+    }
+
+    #[test]
+    fn brightness_bends_the_scale_and_keeps_its_ends() {
+        let tile = Tile { w: 3, h: 1, level: 0, preview: false, data: TileData::Values(vec![-1.0, 0.0, 1.0]) };
+        let n = Norm { centre: 0.0, scale: 1.0 };
+        let grey = |brightness| Mapping { brightness, ..base() }.render(n, &tile);
+        assert_eq!(grey(1.0), [0, 0, 0, 255, 128, 128, 128, 255, 255, 255, 255, 255]);
+        let (lighter, darker) = (grey(2.0), grey(0.5));
+        assert!(lighter[4] > 170 && darker[4] < 80);
+        assert_eq!((lighter[0], lighter[8], darker[0], darker[8]), (0, 255, 0, 255));
+    }
+
+    #[test]
+    fn every_colour_map_has_a_table() {
+        for map in Colormap::ALL {
+            let table = lut(map);
+            assert_ne!(table[0], table[255], "{}", map.label());
+        }
+        // The ones with a neutral middle are light there.
+        for map in [Colormap::BlueRed, Colormap::PurpleGreen, Colormap::BrownTeal] {
+            assert!(lut(map)[128].iter().all(|&c| c > 235), "{}", map.label());
+        }
     }
 
     #[test]

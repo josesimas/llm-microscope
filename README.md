@@ -57,12 +57,15 @@ The *Display* panel controls the picture:
   flattens out quickly as you zoom out. At one weight per pixel the weight itself is always
   shown, with its sign.
 - **Colours**, **Scale**, **Width**, **Centre**, **Curve**: the colour map and the range of values
-  it spans. The default map is blue – white – red. *RGB triples* is the odd one out: three
+  it spans. The default map is blue – white – red. The others are grey, two more with a light
+  middle (purple – white – green, brown – white – teal), Spectral, Viridis, Inferno, Magma,
+  Plasma, Cividis, Turbo and Hot. *RGB triples* is the odd one out: three
   consecutive weights of a row become the red, green and blue of one pixel, so every tensor is
   drawn a third as wide. It works with values, differences and contributions; codes stay grey.
   By default the range is ±3 standard deviations of what is on screen at the current
   zoom level, centred on zero (or on the mean, for tensors such as norm gains that sit far from
   zero).
+- **Brightness**: lightens or darkens the whole picture, flat or 3D.
 - **Scale per**: one colour scale per tensor, or one for the whole model.
 
 NaN is drawn magenta and infinity cyan, at every zoom level.
@@ -92,8 +95,9 @@ from the low end of the colour scale. *Height* stretches or flattens the columns
 - Point at a tensor for its details, click to select it, double-click to fit it.
 
 Everything in the *Display* panel applies as in the flat view, and so do comparing two models,
-running a prompt and exporting a video. The flat view's tensor names, written values and minimap
-are not drawn in 3D.
+running a prompt and exporting a video. Tensor names float above the tensors, and block names
+while the tensors are too small for their own. The flat view's written values and minimap are not
+drawn in 3D.
 
 ## Comparing two models
 
