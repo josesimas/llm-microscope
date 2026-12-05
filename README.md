@@ -44,6 +44,13 @@ side-by-side bands so that they stay compact.
 | Fit a tensor | double-click it |
 | Clear the selection | `Esc` |
 
+Click the name of a block (`blk.12`, `model`, …), which is shown above it while its tensors are
+too small for names of their own, and a larger label opens that says what the block is for and
+what each of its tensors does, in the order the model uses them. The name on a tensor
+(`token_embd.weight · 130560 × 2048 · Q4_K`) does the same for that tensor. Click the name or
+the label again to close it. The explanations are general descriptions of the transformer design,
+matched to the tensors by their names.
+
 Above about 56 pixels per weight the value of each weight is written in its cell. The status
 bar shows the tensor, row, column and exact value under the pointer (and the raw code for
 quantized tensors).

@@ -6,7 +6,7 @@
 //! canvas's size with its own depth buffer, which egui then shows like any other image.
 
 use super::Doc;
-use super::canvas::{Canvas, FrameInfo, ViewSettings, activation, views_for};
+use super::canvas::{Canvas, Explained, FrameInfo, ViewSettings, activation, views_for};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
@@ -901,41 +901,67 @@ impl Scene {
             Some((at, zoom as f32 * distance / clip[3]))
         };
         // Nearest first, so that when names would overlap the one in front is kept.
-        let mut labels: Vec<(f32, egui::Pos2, String, bool)> = Vec::new();
+        let mut labels: Vec<(f32, egui::Pos2, String, bool, Explained)> = Vec::new();
         for &tensor in &named {
             let Some(wr) = doc.layout.rect(tensor) else { continue };
             let Some((at, scale)) = place(wr.x + wr.w / 2.0, wr.y + wr.h / 2.0) else { continue };
-            if wr.w as f32 * scale > 170.0 && wr.h as f32 * scale > 40.0 {
-                labels.push((scale, at, doc.title(tensor), *selected == Some(tensor)));
+            let what = Explained::Tensor(tensor);
+            let explained = canvas.explained == Some(what);
+            if (wr.w as f32 * scale > 170.0 && wr.h as f32 * scale > 40.0) || explained {
+                let rank = if explained { f32::INFINITY } else { scale };
+                labels.push((rank, at, doc.title(tensor), *selected == Some(tensor), what));
             }
         }
-        for group in &doc.layout.groups {
+        for (index, group) in doc.layout.groups.iter().enumerate() {
             if !group.rect.intersects(&reach) {
                 continue;
             }
             let r = &group.rect;
             let Some((at, scale)) = place(r.x + r.w / 2.0, r.y + r.h / 2.0) else { continue };
-            // Only while the tensors inside are too small to carry their own names.
+            // Only while the tensors inside are too small to carry their own names, or while
+            // its explanation is open. An open one is placed first, so that it is not dropped.
             let width = r.w as f32 * scale;
-            if width > 60.0 && width < 700.0 {
-                labels.push((scale, at, group.label.clone(), false));
+            let what = Explained::Group(index);
+            let explained = canvas.explained == Some(what);
+            if (width > 60.0 && width < 700.0) || explained {
+                let rank = if explained { f32::INFINITY } else { scale };
+                labels.push((rank, at, group.label.clone(), false, what));
             }
         }
         labels.sort_by(|a, b| b.0.total_cmp(&a.0));
         let mut taken: Vec<Rect> = Vec::new();
-        for (_, at, text, chosen) in labels {
+        let mut open = None;
+        for (_, at, text, selected, what) in labels {
             let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::WHITE);
             let frame = Rect::from_center_size(at, galley.size() + vec2(8.0, 4.0));
             if !rect.contains_rect(frame) || taken.iter().any(|t| t.intersects(frame.expand(3.0))) {
                 continue;
             }
             taken.push(frame);
+            // A name opens and closes the explanation of its block or tensor.
+            let explained = canvas.explained == Some(what);
+            let response = ui
+                .interact(frame, ui.scope_id().with(("name", format!("{what:?}"))), Sense::click())
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Click for what this is for");
+            if response.clicked() {
+                canvas.explained = (!explained).then_some(what);
+            }
+            if explained {
+                open = Some((what, frame.center_bottom()));
+            }
             painter.rect_filled(frame, 3.0, Color32::from_black_alpha(190));
-            if chosen {
+            if selected || explained || response.hovered() {
                 let accent = egui::Stroke::new(1.5, Color32::from_rgb(255, 176, 46));
                 painter.rect_stroke(frame, 3.0, accent, egui::StrokeKind::Outside);
             }
             painter.galley(frame.min + vec2(4.0, 2.0), galley, Color32::WHITE);
+        }
+        if let Some((what, at)) = open
+            && let Some((title, text)) = doc.explain(what)
+            && super::canvas::paint_explanation(ui, &painter, rect, at, &title, &text)
+        {
+            canvas.explained = None;
         }
     }
 }

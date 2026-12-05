@@ -177,6 +177,14 @@ fn paint_tile(painter: &egui::Painter, screen: Rect, uv: Rect, shown: &Shown) {
     }
 }
 
+/// Something that can be explained in a large label.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Explained {
+    /// A group of the layout, by index.
+    Group(usize),
+    Tensor(u32),
+}
+
 /// What is under the pointer.
 #[derive(Clone, Debug)]
 pub struct Hover {
@@ -219,6 +227,8 @@ pub struct Canvas {
     pub fade: Option<Duration>,
     /// Values of one tensor to pick out, chosen in its distribution chart.
     pub highlight: Option<Highlight>,
+    /// What the open explanation is about, chosen by clicking a name.
+    pub explained: Option<Explained>,
     textures: HashMap<TexKey, TexEntry>,
     frame: u64,
 }
@@ -244,6 +254,7 @@ impl Default for Canvas {
             fit_tensor: None,
             fade: None,
             highlight: None,
+            explained: None,
             textures: HashMap::new(),
             frame: 0,
         }
@@ -310,6 +321,7 @@ impl Canvas {
         self.hover = None;
         self.fit_all = true;
         self.fit_tensor = None;
+        self.explained = None;
     }
 
     pub(super) fn min_zoom(&self, doc: &Doc) -> f64 {
@@ -658,6 +670,7 @@ impl Canvas {
 
         // ---- decorations -------------------------------------------------------------------
         let hovered = self.hover.as_ref().map(|h| h.tensor);
+        let mut open = None;
         for &(tensor, sr) in &labels {
             let is_sel = *selected == Some(tensor);
             let is_hover = hovered == Some(tensor);
@@ -674,28 +687,54 @@ impl Canvas {
                 let galley = painter.layout_no_wrap(text, FontId::proportional(12.0), Color32::from_gray(235));
                 if galley.size().x + 12.0 < sr.right().min(rect.right()) - anchor.x {
                     let bg = Rect::from_min_size(anchor - vec2(3.0, 2.0), galley.size() + vec2(6.0, 4.0));
+                    // The name opens and closes the explanation of the tensor.
+                    let what = Explained::Tensor(tensor);
+                    let explained = self.explained == Some(what);
+                    let response = ui
+                        .interact(bg, ui.scope_id().with(("tensor-label", tensor)), Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                        .on_hover_text("Click for what this tensor is for");
+                    if response.clicked() {
+                        self.explained = (!explained).then_some(what);
+                    }
                     painter.rect_filled(bg, 3.0, Color32::from_black_alpha(190));
+                    if explained || response.hovered() {
+                        painter.rect_stroke(bg, 3.0, Stroke::new(1.5, ACCENT), StrokeKind::Outside);
+                    }
                     painter.galley(anchor, galley, Color32::WHITE);
+                    if explained {
+                        open = Some((what, bg.center_bottom()));
+                    }
                 }
             }
         }
         if settings.labels {
-            for group in &doc.layout.groups {
+            for (index, group) in doc.layout.groups.iter().enumerate() {
                 if !group.rect.intersects(&visible) {
                     continue;
                 }
                 let sr = self.world_rect_to_screen(&group.rect);
-                // Only while the tensors inside are too small to carry their own labels.
-                if sr.width() > 46.0 && sr.width() < 900.0 {
-                    painter.text(
-                        pos2(sr.center().x, sr.top() - 3.0),
-                        Align2::CENTER_BOTTOM,
-                        &group.label,
-                        FontId::proportional(11.0),
-                        settings.background.text(),
-                    );
+                let at =
+                    pos2(sr.center().x.clamp(rect.left() + 30.0, rect.right() - 30.0), sr.top().max(rect.top() + 16.0));
+                let what = Explained::Group(index);
+                let explained = self.explained == Some(what);
+                // Only while the tensors inside are too small to carry their own labels, or
+                // while its explanation is open.
+                if (sr.width() > 46.0 && sr.width() < 900.0) || explained {
+                    if block_label(ui, &painter, index, at - vec2(0.0, 3.0), &group.label, explained, settings) {
+                        self.explained = (!explained).then_some(what);
+                    }
+                    if explained {
+                        open = Some((what, at));
+                    }
                 }
             }
+        }
+        if let Some((what, at)) = open
+            && let Some((title, text)) = doc.explain(what)
+            && paint_explanation(ui, &painter, rect, at, &title, &text)
+        {
+            self.explained = None;
         }
 
         if settings.minimap {
@@ -890,6 +929,69 @@ impl Canvas {
             ui.ctx().request_repaint();
         }
     }
+}
+
+/// Draws the name of a block as something to click, with its bottom centre at `at`. True when
+/// it was clicked.
+pub(super) fn block_label(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    index: usize,
+    at: Pos2,
+    label: &str,
+    explained: bool,
+    settings: &ViewSettings,
+) -> bool {
+    let galley = painter.layout_no_wrap(label.to_string(), FontId::proportional(11.0), settings.background.text());
+    let frame = Rect::from_min_size(pos2(at.x - galley.size().x / 2.0, at.y - galley.size().y), galley.size())
+        .expand2(vec2(4.0, 1.0));
+    let response = ui
+        .interact(frame, ui.scope_id().with(("block-label", index)), Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text("Click for what this block is for");
+    if explained || response.hovered() {
+        let (fill, text) =
+            if explained { (ACCENT, Color32::BLACK) } else { (Color32::from_black_alpha(200), Color32::WHITE) };
+        painter.rect_filled(frame, 3.0, fill);
+        painter.galley(frame.min + vec2(4.0, 1.0), galley, text);
+    } else {
+        painter.galley(frame.min + vec2(4.0, 1.0), galley, settings.background.text());
+    }
+    response.clicked()
+}
+
+/// Draws the explanation of a block as a large label under `anchor`, kept inside `bounds`.
+/// True when it was clicked, which closes it.
+pub(super) fn paint_explanation(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    bounds: Rect,
+    anchor: Pos2,
+    title: &str,
+    text: &str,
+) -> bool {
+    let width = 440.0f32.min(bounds.width() - 40.0).max(120.0);
+    let heading = painter.layout(title.to_string(), FontId::proportional(17.0), Color32::WHITE, width);
+    let body = painter.layout(text.to_string(), FontId::proportional(14.0), Color32::from_gray(225), width);
+    let hint =
+        painter.layout_no_wrap("Click to close".to_string(), FontId::proportional(11.0), Color32::from_gray(140));
+    let size = vec2(width, heading.size().y + 8.0 + body.size().y + 8.0 + hint.size().y) + vec2(28.0, 24.0);
+    let left =
+        (anchor.x - size.x / 2.0).clamp(bounds.left() + 8.0, (bounds.right() - size.x - 8.0).max(bounds.left() + 8.0));
+    let top = (anchor.y + 6.0).clamp(bounds.top() + 8.0, (bounds.bottom() - size.y - 8.0).max(bounds.top() + 8.0));
+    let frame = Rect::from_min_size(pos2(left, top), size);
+    let response = ui.interact(frame, ui.scope_id().with("block-explanation"), Sense::click());
+    painter.rect_filled(frame, 6.0, Color32::from_rgba_unmultiplied(18, 20, 24, 245));
+    painter.rect_stroke(frame, 6.0, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
+    let mut at = frame.min + vec2(14.0, 12.0);
+    let heading_height = heading.size().y;
+    painter.galley(at, heading, Color32::WHITE);
+    at.y += heading_height + 8.0;
+    let body_height = body.size().y;
+    painter.galley(at, body, Color32::WHITE);
+    at.y += body_height + 8.0;
+    painter.galley(at, hint, Color32::WHITE);
+    response.clicked()
 }
 
 fn paint_unsupported(painter: &egui::Painter, sr: Rect, text: &str) {

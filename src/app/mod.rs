@@ -105,6 +105,35 @@ impl Doc {
         }
     }
 
+    /// A title and an explanation of group `index` of the layout, for the label that opens when
+    /// the name of a block is clicked.
+    pub fn explain(&self, what: canvas::Explained) -> Option<(String, String)> {
+        let index = match what {
+            canvas::Explained::Group(index) => index,
+            // The rectangle of all weights in order of value is explained as its group.
+            canvas::Explained::Tensor(t) if (t as usize) >= self.model.tensors.len() => 0,
+            canvas::Explained::Tensor(t) => return llm_microscope::explain::explain_tensor(&self.model, t),
+        };
+        let group = self.layout.groups.get(index)?;
+        Some(match self.arrangement {
+            Arrangement::Logical => llm_microscope::explain::explain(&self.model, group),
+            Arrangement::Physical => (
+                "All tensors, in file order".to_string(),
+                "Every tensor of the model, one under the other in the order they are stored in the file. Each is \
+                 laid out in rows as wide as this rectangle, so it no longer has the shape of its matrix. Blocks \
+                 are not kept apart here; switch Arrangement to Logical to see them."
+                    .to_string(),
+            ),
+            Arrangement::Sorted => (
+                "All weights, sorted by value".to_string(),
+                "Every weight of the model in one rectangle, from the smallest at the top left to the largest at \
+                 the bottom right. It shows how the values are spread over the whole model; which tensor a weight \
+                 belongs to is not kept."
+                    .to_string(),
+            ),
+        })
+    }
+
     /// Statistics of all tensors together, for the model-wide colour scale.
     pub fn pooled_stats(&self, mode: ViewMode) -> Option<Arc<TensorStats>> {
         let signature = self.store.stats_version();
@@ -177,6 +206,8 @@ pub struct Options {
     pub background: Option<String>,
     /// `logical`, `physical` or `sorted`.
     pub arrangement: Option<String>,
+    /// Open the explanation of the block with this name.
+    pub explain: Option<String>,
     /// With `select`: pick out the weights of that tensor between these two values.
     pub highlight: Option<(f32, f32)>,
     /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
@@ -772,6 +803,11 @@ impl eframe::App for App {
             self.canvas.clear();
             self.scene.clear();
             self.canvas.fit_tensor = fit;
+        }
+        if let (Some(doc), Some(name)) = (&self.doc, self.options.explain.take()) {
+            let group = doc.layout.groups.iter().position(|g| g.label == name).map(canvas::Explained::Group);
+            let tensor = || doc.model.tensors.iter().position(|t| t.name.contains(name.as_str()));
+            self.canvas.explained = group.or_else(|| tensor().map(|t| canvas::Explained::Tensor(t as u32)));
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
             Some(doc) if self.settings.view.columns => self.scene.show(

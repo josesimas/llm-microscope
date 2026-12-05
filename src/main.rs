@@ -22,6 +22,7 @@ Usage: llm-microscope [FILE] [options]
   --lines              as --3d, with thin lines side by side instead of columns
   --background NAME    dark | white | sweep
   --arrangement NAME   logical | physical | sorted
+  --explain NAME       open the explanation of a block or tensor, for example blk.12
   --highlight LO:HI    with --select: pick out that tensor's weights from LO up to HI
   --video MP4          with --prompt: save the walk through the tokens as a video, then quit
   --display MODE       values | rgb | codes | diff
@@ -57,6 +58,7 @@ fn parse_args() -> Result<app::Options, String> {
             "--lines" => o.lines = true,
             "--background" => o.background = Some(value("--background")?),
             "--arrangement" => o.arrangement = Some(value("--arrangement")?),
+            "--explain" => o.explain = Some(value("--explain")?),
             "--highlight" => {
                 let text = value("--highlight")?;
                 let ends = text.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
