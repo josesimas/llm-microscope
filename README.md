@@ -67,6 +67,16 @@ The *Display* panel controls the picture:
 
 NaN is drawn magenta and infinity cyan, at every zoom level.
 
+Click a tensor to select it; the panel then shows its figures and the distribution of its
+values. In that chart, scroll to zoom in on a part of the range, drag to move along it and
+double-click to see it all again. Click a bar and the weights with those values turn yellow in
+the picture while the rest of the tensor is dimmed; click the bar again, or *Clear*, to undo.
+Zoomed out, a pixel turns yellow when the weights under it reach into the range, which is known
+only from their smallest and largest value, so more lights up than at one weight per pixel.
+
+*View → Background* swaps the dark background for white, or for a light grey that rises to
+almost white.
+
 ## The 3D view
 
 *View → 3D columns*, or *3D columns* in the *Display* panel, stands the picture up: every weight

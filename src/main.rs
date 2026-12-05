@@ -19,6 +19,8 @@ Usage: llm-microscope [FILE] [options]
   --new-tokens N       tokens to generate after the prompt (default 12)
   --token N            with --prompt: select token N instead of the last one
   --3d                 show the weights as columns in 3D
+  --background NAME    dark | white | sweep
+  --highlight LO:HI    with --select: pick out that tensor's weights from LO up to HI
   --video MP4          with --prompt: save the walk through the tokens as a video, then quit
   --display MODE       values | rgb | codes | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
@@ -49,6 +51,12 @@ fn parse_args() -> Result<app::Options, String> {
             }
             "--token" => o.token = Some(value("--token")?.parse().map_err(|_| "--token needs a number".to_string())?),
             "--3d" => o.columns = true,
+            "--background" => o.background = Some(value("--background")?),
+            "--highlight" => {
+                let text = value("--highlight")?;
+                let ends = text.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                o.highlight = Some(ends.ok_or("--highlight needs two numbers, as in 0.05:0.1")?);
+            }
             "--video" => o.video = Some(PathBuf::from(value("--video")?)),
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),

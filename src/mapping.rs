@@ -269,6 +269,47 @@ impl Mapping {
 
 const ASINH_GAIN: f32 = 10.0;
 
+/// A range of values of one tensor that is picked out in the picture.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Highlight {
+    pub tensor: u32,
+    /// Values from `lo` up to, but not including, `hi`.
+    pub lo: f32,
+    pub hi: f32,
+}
+
+pub const HIGHLIGHT_COLOUR: [u8; 4] = [255, 230, 0, 255];
+
+impl Highlight {
+    /// Whether a texel holds a weight in the range. Above one weight per texel this is known
+    /// only from the smallest and largest weight under it, so it can say yes too often.
+    pub fn holds(&self, t: &Texel) -> bool {
+        t.n > 0 && t.max >= self.lo && t.min < self.hi
+    }
+
+    /// Repaints the picture of `tiles` (one, or the three channels of an RGB picture): texels
+    /// holding a weight in the range get the highlight colour, the others are dimmed.
+    pub fn paint(&self, pixels: &mut [u8], tiles: &[&Tile]) {
+        let Some(first) = tiles.first() else { return };
+        if tiles.iter().any(|t| (t.w, t.h) != (first.w, first.h)) {
+            return;
+        }
+        for (i, px) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate().take((first.w * first.h) as usize) {
+            let (x, y) = (i as u32 % first.w, i as u32 / first.w);
+            if px[3] == 0 {
+                continue;
+            }
+            if tiles.iter().any(|t| self.holds(&t.texel(x, y))) {
+                *px = HIGHLIGHT_COLOUR;
+            } else {
+                for c in &mut px[..3] {
+                    *c = (*c as u16 * 3 / 10) as u8;
+                }
+            }
+        }
+    }
+}
+
 pub const NAN_COLOUR: [u8; 4] = [255, 0, 255, 255];
 pub const INF_COLOUR: [u8; 4] = [0, 255, 255, 255];
 
@@ -527,6 +568,20 @@ mod tests {
         let coarse = Tile { w: 2, h: 1, level: 3, preview: false, data: TileData::Stats(planes) };
         let rms = Mapping { aggregate: Aggregate::Rms, ..base() };
         assert_eq!(rms.heights(Norm { centre: 2.0, scale: 2.0 }, &coarse), vec![0.75, 0.0]);
+    }
+
+    #[test]
+    fn highlight_picks_texels_holding_the_range() {
+        let h = Highlight { tensor: 0, lo: 0.5, hi: 1.0 };
+        let tile = Tile { w: 3, h: 1, level: 0, preview: false, data: TileData::Values(vec![0.5, 1.0, f32::NAN]) };
+        let mut pixels = vec![100, 200, 50, 255, 100, 200, 50, 255, 9, 9, 9, 0];
+        h.paint(&mut pixels, &[&tile]);
+        // The low end is in the range and the high end is not; empty pixels are left alone.
+        assert_eq!(pixels, [255, 230, 0, 255, 30, 60, 15, 255, 9, 9, 9, 0]);
+        // A texel of several weights counts when its smallest to largest weight reaches the range.
+        let spans = |min, max| Texel { mean: 0.0, min, max, mean_sq: 0.0, n: 8, flags: 0 };
+        assert!(h.holds(&spans(-2.0, 0.6)) && h.holds(&spans(0.9, 5.0)));
+        assert!(!h.holds(&spans(-2.0, 0.4)) && !h.holds(&spans(1.0, 5.0)));
     }
 
     #[test]

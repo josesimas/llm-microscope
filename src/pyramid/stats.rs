@@ -164,7 +164,7 @@ pub const SAMPLE_LIMIT: u64 = 262_144;
 const CHUNKS: u64 = 256;
 const CHUNK_LEN: u64 = 1024;
 const PATCHES: u64 = 64;
-pub const HIST_BINS: usize = 256;
+pub const HIST_BINS: usize = 1024;
 
 /// Statistics from a sample of the tensor: evenly spaced runs of weights for the overall
 /// figures, and small square patches for the per-level figures of the levels that are never

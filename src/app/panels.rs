@@ -3,7 +3,7 @@
 use super::App;
 use super::canvas::format_value;
 use egui::{Color32, RichText, Sense, Stroke, pos2, vec2};
-use llm_microscope::mapping::{Centre, Colormap, Curve, Display, Mapping, RangeMode, Scope};
+use llm_microscope::mapping::{Centre, Colormap, Curve, Display, Highlight, Mapping, RangeMode, Scope};
 use llm_microscope::pyramid::disk::cache_size;
 use llm_microscope::pyramid::{Aggregate, BuildState, TensorStats, View, ViewMode};
 use std::path::PathBuf;
@@ -117,6 +117,11 @@ impl App {
                 ui.checkbox(&mut self.settings.view.minimap, "Minimap");
                 ui.separator();
                 ui.checkbox(&mut self.settings.view.columns, "3D columns");
+                ui.menu_button("Background", |ui| {
+                    for b in super::canvas::Background::ALL {
+                        ui.radio_value(&mut self.settings.view.background, b, b.label());
+                    }
+                });
                 let mut run = !self.settings.hide_run_panel;
                 if ui.checkbox(&mut run, "Run panel").changed() {
                     self.settings.hide_run_panel = !run;
@@ -440,7 +445,8 @@ impl App {
                             ViewMode::Contrib(_) => "Contributions",
                             _ => "Values",
                         };
-                        histogram(ui, s, &self.settings.mapping, what);
+                        let pick = self.selected.filter(|&sel| sel == t);
+                        histogram(ui, s, &self.settings.mapping, what, pick, &mut self.highlight);
                     } else {
                         ui.weak("Reading statistics…");
                     }
@@ -599,46 +605,149 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running
 }
 
 /// Histogram of a sample of the weights, with the colour scale of the 1:1 view marked.
-fn histogram(ui: &mut egui::Ui, stats: &TensorStats, mapping: &Mapping, what: &str) {
+/// The distribution chart. Scroll zooms, drag moves, double-click shows everything again.
+/// With `tensor` given, clicking a bar picks out the weights of its values in `highlight`.
+fn histogram(
+    ui: &mut egui::Ui,
+    stats: &TensorStats,
+    mapping: &Mapping,
+    what: &str,
+    tensor: Option<u32>,
+    highlight: &mut Option<Highlight>,
+) {
     let hist = &stats.hist;
+    let n = hist.bins.len().max(1);
     let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 96.0), Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 96.0), Sense::click_and_drag());
     let painter = ui.painter_at(rect);
     painter.rect_filled(rect, 3.0, Color32::from_rgb(22, 24, 28));
-    let peak = hist.bins.iter().copied().max().unwrap_or(0).max(1) as f32;
-    let n = hist.bins.len().max(1);
     let plot = rect.shrink2(vec2(4.0, 6.0));
-    let bar_w = plot.width() / n as f32;
-    for (i, &count) in hist.bins.iter().enumerate() {
+
+    // The part of the chart shown, as fractions of its whole width.
+    let id = ui.scope_id().with("distribution-view");
+    let (mut from, mut to): (f32, f32) = ui.data(|d| d.get_temp(id)).unwrap_or((0.0, 1.0));
+    let at = |x: f32, from: f32, to: f32| from + (x - plot.left()) / plot.width() * (to - from);
+    if let Some(p) = response.hover_pos() {
+        let (scroll, pinch) = ui.input(|i| (i.smooth_scroll_delta().y, i.zoom_delta()));
+        let factor = (-scroll * 0.006).exp() / pinch;
+        if factor != 1.0 {
+            let anchor = at(p.x, from, to);
+            // Never closer than four bars across.
+            let span = ((to - from) * factor).clamp((4.0 / n as f32).min(1.0), 1.0);
+            let share = (anchor - from) / (to - from);
+            from = (anchor - share * span).clamp(0.0, 1.0 - span);
+            to = from + span;
+            // The panel around the chart must not scroll as well.
+            ui.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
+        }
+    }
+    if response.dragged() {
+        let span = to - from;
+        from = (from - response.drag_delta().x / plot.width() * span).clamp(0.0, 1.0 - span);
+        to = from + span;
+    }
+    if response.double_clicked() {
+        (from, to) = (0.0, 1.0);
+    }
+    ui.data_mut(|d| d.insert_temp(id, (from, to)));
+    let span = to - from;
+
+    let bin_w = (hist.hi - hist.lo) / n as f32;
+    let value_x = |v: f32| plot.left() + ((v - hist.lo) / (hist.hi - hist.lo) - from) / span * plot.width();
+    let first = ((from * n as f32) as usize).min(n - 1);
+    let last = ((to * n as f32).ceil() as usize).clamp(first + 1, n);
+    let hovered = response
+        .hover_pos()
+        .filter(|p| plot.x_range().contains(p.x))
+        .map(|p| ((at(p.x, from, to) * n as f32) as usize).min(n - 1));
+    // Heights are relative to the tallest bar in view, so zooming in on a tail raises it.
+    let peak = hist.bins[first..last].iter().copied().max().unwrap_or(0).max(1) as f32;
+    let bar_w = (plot.width() / (span * n as f32)).max(1.0);
+    for i in first..last {
+        let count = hist.bins[i];
         if count == 0 {
             continue;
         }
         // Square-root height keeps the tails visible.
         let h = (count as f32 / peak).sqrt() * plot.height();
-        let x = plot.left() + i as f32 * bar_w;
+        let x = value_x(hist.lo + i as f32 * bin_w);
+        let colour =
+            if hovered == Some(i) { Color32::from_rgb(190, 210, 235) } else { Color32::from_rgb(120, 150, 190) };
         painter.rect_filled(
-            egui::Rect::from_min_max(pos2(x, plot.bottom() - h), pos2(x + bar_w.max(1.0), plot.bottom())),
+            egui::Rect::from_min_max(pos2(x, plot.bottom() - h), pos2(x + bar_w, plot.bottom())),
             0.0,
-            Color32::from_rgb(120, 150, 190),
+            colour,
         );
     }
-    let to_x = |v: f32| plot.left() + (v - hist.lo) / (hist.hi - hist.lo) * plot.width();
+    let [r, g, b, _] = llm_microscope::mapping::HIGHLIGHT_COLOUR;
+    let yellow = Color32::from_rgb(r, g, b);
+    if let Some(h) = highlight.filter(|h| Some(h.tensor) == tensor) {
+        let (x0, x1) = (value_x(h.lo), value_x(h.hi).max(value_x(h.lo) + 1.5));
+        painter.rect_filled(
+            egui::Rect::from_min_max(pos2(x0, plot.top()), pos2(x1, plot.bottom())),
+            0.0,
+            yellow.gamma_multiply(0.75),
+        );
+    }
     let norm = mapping.norm(stats, 0, false);
-    for (v, colour) in [(norm.lo(), Color32::from_rgb(255, 176, 46)), (norm.hi(), Color32::from_rgb(255, 176, 46))] {
-        let x = to_x(v);
+    for v in [norm.lo(), norm.hi()] {
+        let x = value_x(v);
         if x >= rect.left() && x <= rect.right() {
-            painter.line_segment([pos2(x, rect.top()), pos2(x, rect.bottom())], Stroke::new(1.0, colour));
+            painter.line_segment(
+                [pos2(x, rect.top()), pos2(x, rect.bottom())],
+                Stroke::new(1.0, Color32::from_rgb(255, 176, 46)),
+            );
         }
     }
+
+    let range = |i: usize| (hist.lo + i as f32 * bin_w, hist.lo + (i + 1) as f32 * bin_w);
+    if let Some(i) = hovered {
+        let total: u64 = hist.bins.iter().map(|&c| c as u64).sum::<u64>() + hist.below as u64 + hist.above as u64;
+        let (lo, hi) = range(i);
+        response.clone().on_hover_text_at_pointer(format!(
+            "{} … {}\n{} of {} sampled weights ({:.2} %)",
+            format_value(lo),
+            format_value(hi),
+            hist.bins[i],
+            total,
+            hist.bins[i] as f64 * 100.0 / total.max(1) as f64
+        ));
+        if let (Some(tensor), true, false) = (tensor, response.clicked(), response.double_clicked()) {
+            let (lo, hi) = range(i);
+            // The last bar also holds the largest value itself.
+            let hi = if i + 1 == n { hist.hi.next_up() } else { hi };
+            let picked = Highlight { tensor, lo, hi };
+            *highlight = if *highlight == Some(picked) { None } else { Some(picked) };
+        }
+    }
+
     ui.horizontal(|ui| {
-        ui.small(format_value(hist.lo));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| ui.small(format_value(hist.hi)));
+        ui.small(format_value(hist.lo + from * (hist.hi - hist.lo)));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.small(format_value(hist.lo + to * (hist.hi - hist.lo)))
+        });
     });
+    if let Some(h) = highlight.filter(|h| Some(h.tensor) == tensor) {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(format!("Highlighted: {} … {}", format_value(h.lo), format_value(h.hi)))
+                    .small()
+                    .color(yellow),
+            );
+            if ui.small_button("Clear").clicked() {
+                *highlight = None;
+            }
+        });
+    }
     let outside = hist.below + hist.above;
     let mut note = what.to_string();
     note += " in a sample of the weights; orange lines mark the colour scale at one weight per pixel.";
     if outside > 0 {
         note += &format!(" {outside} sampled values lie outside the plotted range.");
+    }
+    note += " Scroll to zoom, drag to move, double-click to see it all.";
+    if tensor.is_some() {
+        note += " Click a bar to highlight the weights with those values.";
     }
     ui.add(egui::Label::new(RichText::new(note).weak().small()).wrap());
 }

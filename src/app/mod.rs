@@ -129,6 +129,10 @@ pub struct Options {
     pub token: Option<usize>,
     /// Start in the 3D view.
     pub columns: bool,
+    /// `dark`, `white` or `sweep`.
+    pub background: Option<String>,
+    /// With `select`: pick out the weights of that tensor between these two values.
+    pub highlight: Option<(f32, f32)>,
     /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
     pub video: Option<PathBuf>,
     /// With `screenshot`: wait until every tensor's zoom levels are built.
@@ -161,6 +165,8 @@ pub struct App {
     shot: Option<Shot>,
     export_requested: bool,
     export_result: Arc<Mutex<Option<String>>>,
+    /// Values of the selected tensor picked out in the picture, chosen in its distribution chart.
+    highlight: Option<mapping::Highlight>,
     /// The video being recorded.
     video: Option<video::Recording>,
     /// The part of the window a video shows: everything between the menu and the status bar.
@@ -229,6 +235,7 @@ impl App {
             shot,
             export_requested: false,
             export_result: Arc::new(Mutex::new(None)),
+            highlight: None,
             video: None,
             video_area: egui::Rect::NOTHING,
             quit_after_video: false,
@@ -258,6 +265,13 @@ impl App {
         }
         if app.options.columns {
             app.settings.view.columns = true;
+        }
+        if let Some(b) = &app.options.background {
+            app.settings.view.background = match b.as_str() {
+                "white" => canvas::Background::White,
+                "sweep" => canvas::Background::Sweep,
+                _ => canvas::Background::Dark,
+            };
         }
         if let Some(d) = &app.options.display {
             if d == "rgb" {
@@ -349,6 +363,9 @@ impl App {
                     let found = doc.model.tensors.iter().position(|t| t.name.contains(needle.as_str()));
                     self.selected = found.map(|i| i as u32);
                     self.canvas.fit_tensor = self.selected;
+                    if let (Some(tensor), Some((lo, hi))) = (self.selected, self.options.highlight) {
+                        self.highlight = Some(mapping::Highlight { tensor, lo, hi });
+                    }
                 }
                 let mut title = doc.model.display_name();
                 match doc.store.reference() {
@@ -660,6 +677,11 @@ impl eframe::App for App {
             self.last_mapping = self.settings.mapping;
             self.mapping_gen += 1;
         }
+        // A highlight belongs to the selected tensor.
+        if self.highlight.is_some_and(|h| Some(h.tensor) != self.selected) {
+            self.highlight = None;
+        }
+        self.canvas.highlight = self.highlight;
         if self.export_requested {
             self.export_requested = false;
             self.export_view(&ctx);
@@ -691,7 +713,7 @@ impl eframe::App for App {
                 doc,
                 &self.settings.mapping,
                 self.mapping_gen,
-                self.settings.view.column_height,
+                &self.settings.view,
                 &mut self.selected,
             ),
             Some(doc) => self.canvas.show(

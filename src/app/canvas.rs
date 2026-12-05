@@ -7,12 +7,74 @@ use egui::{
 use llm_microscope::camera::Camera;
 use llm_microscope::decode::{DecodeKind, decode_range};
 use llm_microscope::layout::Rect64;
-use llm_microscope::mapping::{Colormap, Display, Mapping, Scope};
+use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
 use llm_microscope::pyramid::{Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode};
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+/// What is behind the tensors.
+#[derive(Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+pub enum Background {
+    #[default]
+    Dark,
+    White,
+    /// Light grey at the bottom rising to almost white.
+    Sweep,
+}
+
+impl Background {
+    pub const ALL: [Background; 3] = [Background::Dark, Background::White, Background::Sweep];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Background::Dark => "Dark",
+            Background::White => "White",
+            Background::Sweep => "Grey sweep",
+        }
+    }
+
+    pub fn light(self) -> bool {
+        self != Background::Dark
+    }
+
+    /// Colours at the bottom and at the top.
+    fn ends(self) -> (Color32, Color32) {
+        match self {
+            Background::Dark => (BACKGROUND, BACKGROUND),
+            Background::White => (Color32::WHITE, Color32::WHITE),
+            Background::Sweep => (Color32::from_rgb(196, 200, 207), Color32::from_rgb(252, 252, 253)),
+        }
+    }
+
+    pub fn paint(self, painter: &egui::Painter, rect: Rect) {
+        let (bottom, top) = self.ends();
+        let mut mesh = egui::Mesh::default();
+        mesh.colored_vertex(rect.left_top(), top);
+        mesh.colored_vertex(rect.right_top(), top);
+        // Most of the height stays close to the top colour; the grey gathers at the bottom.
+        let mid = pos2(0.0, rect.top() + rect.height() * 0.55);
+        let between = Color32::from_rgb(
+            ((top.r() as u16 * 3 + bottom.r() as u16) / 4) as u8,
+            ((top.g() as u16 * 3 + bottom.g() as u16) / 4) as u8,
+            ((top.b() as u16 * 3 + bottom.b() as u16) / 4) as u8,
+        );
+        mesh.colored_vertex(pos2(rect.left(), mid.y), between);
+        mesh.colored_vertex(pos2(rect.right(), mid.y), between);
+        mesh.colored_vertex(rect.left_bottom(), bottom);
+        mesh.colored_vertex(rect.right_bottom(), bottom);
+        for [a, b, c] in [[0, 1, 3], [0, 3, 2], [2, 3, 5], [2, 5, 4]] {
+            mesh.add_triangle(a, b, c);
+        }
+        painter.add(egui::Shape::mesh(mesh));
+    }
+
+    /// Text drawn straight on the background.
+    pub fn text(self) -> Color32 {
+        if self.light() { Color32::from_gray(80) } else { Color32::from_gray(150) }
+    }
+}
 
 /// Canvas options that are saved between sessions.
 #[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -26,11 +88,20 @@ pub struct ViewSettings {
     pub columns: bool,
     /// Height of the columns, as a multiple of the usual.
     pub column_height: f32,
+    pub background: Background,
 }
 
 impl Default for ViewSettings {
     fn default() -> Self {
-        Self { labels: true, outlines: true, values: true, minimap: true, columns: false, column_height: 1.0 }
+        Self {
+            labels: true,
+            outlines: true,
+            values: true,
+            minimap: true,
+            columns: false,
+            column_height: 1.0,
+            background: Background::Dark,
+        }
     }
 }
 
@@ -49,6 +120,7 @@ struct Signature {
     tiles: [usize; 3],
     stats: usize,
     mapping_gen: u64,
+    highlight: Option<Highlight>,
 }
 
 struct TexEntry {
@@ -139,6 +211,8 @@ pub struct Canvas {
     /// How long a contribution tile takes to fade into the one for the next token. `None`
     /// swaps them at once.
     pub fade: Option<Duration>,
+    /// Values of one tensor to pick out, chosen in its distribution chart.
+    pub highlight: Option<Highlight>,
     textures: HashMap<TexKey, TexEntry>,
     frame: u64,
 }
@@ -163,6 +237,7 @@ impl Default for Canvas {
             fit_all: true,
             fit_tensor: None,
             fade: None,
+            highlight: None,
             textures: HashMap::new(),
             frame: 0,
         }
@@ -291,7 +366,7 @@ impl Canvas {
         self.rect = rect;
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
-        painter.rect_filled(rect, 0.0, BACKGROUND);
+        settings.background.paint(&painter, rect);
         let (vw, vh) = (rect.width() as f64, rect.height() as f64);
 
         self.apply_fit(doc, vw, vh);
@@ -332,6 +407,7 @@ impl Canvas {
         }
 
         // ---- tiles ---------------------------------------------------------------------------
+        let tensor_back = if settings.background.light() { Color32::from_rgb(214, 217, 223) } else { TENSOR_BACK };
         let visible = self.camera.visible(vw, vh);
         let focus = response.hover_pos().unwrap_or(rect.center());
         let mut wanted: Vec<(f32, TileKey)> = Vec::new();
@@ -357,7 +433,7 @@ impl Canvas {
                 }
                 let bands = &doc.layout.bands[tensor as usize];
                 for band in bands {
-                    painter.rect_filled(self.world_rect_to_screen(&band.rect), 0.0, TENSOR_BACK);
+                    painter.rect_filled(self.world_rect_to_screen(&band.rect), 0.0, tensor_back);
                 }
                 labels.push((tensor, sr));
                 if !meta.drawable() {
@@ -565,7 +641,7 @@ impl Canvas {
                         Align2::CENTER_BOTTOM,
                         &group.label,
                         FontId::proportional(11.0),
-                        Color32::from_gray(150),
+                        settings.background.text(),
                     );
                 }
             }
@@ -607,10 +683,12 @@ impl Canvas {
             return stale(&mut self.textures);
         }
         let ptr = |t: &Option<Arc<Tile>>| t.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+        let highlight = self.highlight.filter(|h| h.tensor == views[0].tensor);
         let signature = Signature {
             tiles: [ptr(&tiles[0]), ptr(&tiles[1]), ptr(&tiles[2])],
             stats: Arc::as_ptr(stats) as usize,
             mapping_gen,
+            highlight,
         };
         if let Some(e) = self.textures.get_mut(&key)
             && e.signature == signature
@@ -624,11 +702,15 @@ impl Canvas {
 
         let first = tiles[0].as_ref().unwrap();
         let norm = mapping.norm(stats, level, first.preview);
-        let pixels = if views.len() == 3 {
+        let mut pixels = if views.len() == 3 {
             mapping.render_rgb(norm, [first, tiles[1].as_ref().unwrap(), tiles[2].as_ref().unwrap()])
         } else {
             mapping.render(norm, first)
         };
+        if let Some(h) = highlight {
+            let shown: Vec<&Tile> = tiles[..views.len()].iter().map(|t| t.as_deref().unwrap()).collect();
+            h.paint(&mut pixels, &shown);
+        }
         let image = egui::ColorImage::from_rgba_premultiplied([first.w as usize, first.h as usize], &pixels);
         let options = egui::TextureOptions {
             magnification: egui::TextureFilter::Nearest,

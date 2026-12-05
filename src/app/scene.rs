@@ -6,10 +6,10 @@
 //! canvas's size with its own depth buffer, which egui then shows like any other image.
 
 use super::Doc;
-use super::canvas::{Canvas, FrameInfo, activation, views_for};
+use super::canvas::{Canvas, FrameInfo, ViewSettings, activation, views_for};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
-use llm_microscope::mapping::{Colormap, Display, Mapping, Scope};
+use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
 use llm_microscope::pyramid::{Geom, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,7 +27,6 @@ const MAX_DRAWS: usize = 4096;
 const SAMPLES: u32 = 4;
 const COLOUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
-const BACKGROUND: [f64; 3] = [14.0 / 255.0, 15.0 / 255.0, 17.0 / 255.0];
 
 const SHADER: &str = r#"
 struct Globals {
@@ -233,6 +232,7 @@ struct Signature {
     tiles: [usize; 3],
     stats: usize,
     mapping_gen: u64,
+    highlight: Option<Highlight>,
 }
 
 struct Columns {
@@ -460,14 +460,24 @@ impl Gpu {
 
 /// The columns of one tile: where each stands in the tile, its height and its colour.
 /// Only rows `rows` of the tile's own texel rows belong to the band being drawn.
-fn instances(mapping: &Mapping, stats: &TensorStats, tiles: &[Arc<Tile>], rows: std::ops::Range<u32>) -> Vec<Instance> {
+fn instances(
+    mapping: &Mapping,
+    stats: &TensorStats,
+    tiles: &[Arc<Tile>],
+    rows: std::ops::Range<u32>,
+    highlight: Option<Highlight>,
+) -> Vec<Instance> {
     let first = &tiles[0];
     let norm = mapping.norm(stats, first.level, first.preview);
-    let colours = if tiles.len() == 3 {
+    let mut colours = if tiles.len() == 3 {
         mapping.render_rgb(norm, [&tiles[0], &tiles[1], &tiles[2]])
     } else {
         mapping.render(norm, first)
     };
+    if let Some(h) = highlight {
+        let shown: Vec<&Tile> = tiles.iter().map(|t| t.as_ref()).collect();
+        h.paint(&mut colours, &shown);
+    }
     let mut heights = mapping.heights(norm, first);
     if tiles.len() == 3 && tiles[1..].iter().all(|t| (t.w, t.h) == (first.w, first.h)) {
         for other in &tiles[1..] {
@@ -505,7 +515,7 @@ impl Scene {
         doc: &Doc,
         mapping: &Mapping,
         mapping_gen: u64,
-        height: f32,
+        settings: &ViewSettings,
         selected: &mut Option<u32>,
     ) {
         self.frame += 1;
@@ -513,6 +523,7 @@ impl Scene {
         canvas.rect = rect;
         let response = ui.allocate_rect(rect, Sense::click_and_drag());
         let painter = ui.painter_at(rect);
+        settings.background.paint(&painter, rect);
         let Some(state) = state else {
             painter.text(
                 rect.center(),
@@ -629,6 +640,7 @@ impl Scene {
                 if geom.is_empty() {
                     continue;
                 }
+                let highlight = canvas.highlight.filter(|h| h.tensor == tensor);
                 let stats: Option<Arc<TensorStats>> = match mapping.scope {
                     Scope::Tensor => doc.store.stats(tensor, views[0].mode),
                     Scope::Model => doc.pooled_stats(views[0].mode),
@@ -684,12 +696,13 @@ impl Scene {
                                     tiles: [ptr(0), ptr(1), ptr(2)],
                                     stats: Arc::as_ptr(stats) as usize,
                                     mapping_gen,
+                                    highlight,
                                 };
                                 let current = self.columns.get(&key).is_some_and(|c| c.signature == signature);
                                 if !current && budget > 0 {
                                     budget -= 1;
                                     use wgpu::util::DeviceExt;
-                                    let data = instances(mapping, stats, &tiles, lo..hi);
+                                    let data = instances(mapping, stats, &tiles, lo..hi, highlight);
                                     let buffer = (!data.is_empty()).then(|| {
                                         state.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                                             label: Some("columns of a tile"),
@@ -743,7 +756,7 @@ impl Scene {
 
         // ---- drawing -----------------------------------------------------------------------
         // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
-        let column = (vh / zoom) as f32 * 0.09 * height;
+        let column = (vh / zoom) as f32 * 0.09 * settings.column_height;
         let reach_far = distance * (1.0 + REACH as f32 * 3.0);
         let globals =
             Globals { view_proj: eye.view_proj(aspect, distance * 0.02, reach_far), params: [column, 0.0, 0.0, 0.0] };
@@ -766,13 +779,8 @@ impl Scene {
                     view: &targets.multisampled,
                     resolve_target: Some(&targets.resolved),
                     ops: wgpu::Operations {
-                        // The target is sRGB-encoded, so the clear colour is given as light.
-                        load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: BACKGROUND[0].powf(2.2),
-                            g: BACKGROUND[1].powf(2.2),
-                            b: BACKGROUND[2].powf(2.2),
-                            a: 1.0,
-                        }),
+                        // Clear, so that the background painted behind the picture shows through.
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                         store: wgpu::StoreOp::Discard,
                     },
                     depth_slice: None,
@@ -805,7 +813,7 @@ impl Scene {
             egui::Align2::LEFT_BOTTOM,
             "Drag to turn  ·  right-drag or Shift-drag to move  ·  scroll to zoom",
             FontId::proportional(11.0),
-            Color32::from_gray(140),
+            settings.background.text(),
         );
     }
 }
