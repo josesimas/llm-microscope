@@ -4,12 +4,12 @@
 //! The caller (the UI) never touches the model file. Each frame it calls [`TileStore::get`]
 //! for the tiles it wants to draw and [`TileStore::set_wanted`] with those it is missing.
 
-use super::build::{Reader, Reference, build_direct, build_preview, build_pyramid};
+use super::build::{Activations, Reader, Reference, build_direct, build_preview, build_pyramid};
 use super::disk::{self, PyramidFile};
-use super::stats::{TensorStats, sample_stats};
+use super::stats::{TensorStats, sample_stats_with};
 use super::tile::{Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode};
 use crate::source::Model;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use lru::LruCache;
 use rayon::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -59,6 +59,7 @@ struct TileCache {
 struct Inner {
     model: Arc<Model>,
     reference: Option<Reference>,
+    activations: Mutex<Option<Arc<Activations>>>,
     cache_dir: PathBuf,
     /// Cache directory of the reference model; part of the identity of difference pyramids.
     reference_dir: PathBuf,
@@ -116,6 +117,7 @@ impl TileStore {
         let inner = Arc::new(Inner {
             model,
             reference,
+            activations: Mutex::new(None),
             cache_dir,
             reference_dir,
             shared: Mutex::new(Shared::default()),
@@ -176,6 +178,29 @@ impl TileStore {
     /// The model that difference views subtract, with the pairing of its tensors.
     pub fn reference(&self) -> Option<&Reference> {
         self.inner.reference.as_ref()
+    }
+
+    /// Replaces the activations that [`ViewMode::Contrib`] views multiply the weights by.
+    /// Tiles and statistics of earlier activations are dropped.
+    pub fn set_activations(&self, activations: Option<Arc<Activations>>) {
+        let epoch = activations.as_ref().map(|a| a.epoch);
+        *self.inner.activations.lock().unwrap() = activations;
+        let old = |mode: ViewMode| matches!(mode, ViewMode::Contrib(e) if Some(e) != epoch);
+        let mut s = self.inner.shared.lock().unwrap();
+        s.stats.retain(|v, _| !old(v.mode));
+        s.failed.retain(|k| !old(k.view.mode));
+        drop(s);
+        let mut c = self.inner.tiles.lock().unwrap();
+        let stale: Vec<TileKey> = c.lru.iter().filter(|(k, _)| old(k.view.mode)).map(|(k, _)| *k).collect();
+        for k in stale {
+            if let Some(t) = c.lru.pop(&k) {
+                c.bytes -= t.bytes();
+            }
+        }
+    }
+
+    pub fn activations(&self) -> Option<Arc<Activations>> {
+        self.inner.activations.lock().unwrap().clone()
     }
 
     /// Statistics of what `mode` shows of a tensor.
@@ -275,10 +300,18 @@ impl Inner {
                     s = self.wake.wait(s).unwrap();
                 }
             };
+            // Activations replaced since the tile was asked for: nobody wants it any more.
+            if self.outdated(key.view) {
+                self.shared.lock().unwrap().inflight.remove(&key);
+                continue;
+            }
             self.ensure_stats(stats_key(key.view));
             let result = self.compute(key);
             let mut s = self.shared.lock().unwrap();
             s.inflight.remove(&key);
+            if result.is_err() && self.outdated(key.view) {
+                continue;
+            }
             match result {
                 Ok(Some(tile)) => {
                     // A preview that finished after the real pyramid arrived is stale.
@@ -300,6 +333,23 @@ impl Inner {
         }
     }
 
+    /// True for a contribution view of activations that are no longer the current ones.
+    fn outdated(&self, view: View) -> bool {
+        let ViewMode::Contrib(epoch) = view.mode else { return false };
+        self.activations.lock().unwrap().as_ref().is_none_or(|a| a.epoch != epoch)
+    }
+
+    fn reader(&self, view: View) -> Result<Reader<'_>> {
+        if let ViewMode::Contrib(epoch) = view.mode {
+            let current = self.activations.lock().unwrap().clone().filter(|a| a.epoch == epoch);
+            let scale = current
+                .and_then(|a| a.scales.get(view.tensor as usize).cloned().flatten())
+                .context("no activations for this tensor")?;
+            return Reader::with_scale(&self.model, view, scale);
+        }
+        Reader::with_reference(&self.model, self.reference.as_ref(), view)
+    }
+
     fn compute(&self, key: TileKey) -> Result<Option<Tile>> {
         if key.level >= STORED_LEVEL {
             let pyramid = match self.shared.lock().unwrap().views.get(&key.view) {
@@ -309,10 +359,10 @@ impl Inner {
             if let Some(p) = pyramid {
                 return p.read_tile(key.level, key.tx, key.ty);
             }
-            let mut reader = Reader::with_reference(&self.model, self.reference.as_ref(), key.view)?;
+            let mut reader = self.reader(key.view)?;
             return build_preview(&mut reader, key.level, key.tx, key.ty);
         }
-        let mut reader = Reader::with_reference(&self.model, self.reference.as_ref(), key.view)?;
+        let mut reader = self.reader(key.view)?;
         build_direct(&mut reader, key.level, key.tx, key.ty)
     }
 
@@ -324,8 +374,10 @@ impl Inner {
                 return;
             }
         }
-        let stats = sample_stats(&self.model, self.reference.as_ref(), key).unwrap_or_else(|e| {
-            log::warn!("statistics for tensor {} failed: {e:#}", key.tensor);
+        let stats = self.reader(key).and_then(|r| sample_stats_with(r, key.tensor)).unwrap_or_else(|e| {
+            if !self.outdated(key) {
+                log::warn!("statistics for tensor {} failed: {e:#}", key.tensor);
+            }
             TensorStats::default()
         });
         let mut s = self.shared.lock().unwrap();
@@ -415,7 +467,9 @@ impl Inner {
 
     /// Picks the next view to build: one that is on screen, else the next tensor in file order.
     fn next_view(&self, s: &mut Shared) -> Option<View> {
-        if let Some(v) = s.wanted_views.iter().find(|v| !s.views.contains_key(v)) {
+        // Contributions change with every token, so their coarse levels stay sampled previews.
+        let stored = |v: &&View| !matches!(v.mode, ViewMode::Contrib(_));
+        if let Some(v) = s.wanted_views.iter().filter(stored).find(|v| !s.views.contains_key(v)) {
             return Some(*v);
         }
         if !self.background.load(Ordering::Relaxed) {
@@ -557,6 +611,35 @@ mod tests {
         let key = TileKey { view: View { tensor: 0, mode: ViewMode::Diff }, level: 0, tx: 0, ty: 0 };
         store.set_wanted(vec![key], vec![]);
         wait_for(|| store.failed(key).then_some(()));
+    }
+
+    #[test]
+    fn contribution_views_multiply_by_the_activations() {
+        use crate::pyramid::Scale;
+        let values: Vec<f32> = (0..40 * 30).map(|i| (i % 7) as f32 - 3.0).collect();
+        let (_tmp, model) = model_from_f32(&[40, 30], &values);
+        let cache = tempfile::tempdir().unwrap();
+        let store = TileStore::new(Arc::new(model), cache.path().to_owned(), Box::new(|| {}));
+        let x: Vec<f32> = (0..30).map(|j| j as f32 * 0.5).collect();
+        let tile = |epoch: u32, scale: Scale| {
+            store.set_activations(Some(Arc::new(Activations { epoch, scales: vec![Some(scale)] })));
+            let key = TileKey { view: View { tensor: 0, mode: ViewMode::Contrib(epoch) }, level: 0, tx: 0, ty: 0 };
+            wait_for(|| {
+                store.set_wanted(vec![key], vec![]);
+                store.get(key)
+            })
+        };
+        let t = tile(1, Scale::Cols(x.clone().into()));
+        for (r, c) in [(0u32, 0u32), (3, 7), (39, 29)] {
+            assert_eq!(t.texel(c, r).mean, values[(r * 30 + c) as usize] * x[c as usize]);
+        }
+        assert!(store.stats(0, ViewMode::Contrib(1)).is_some());
+        // A lookup keeps one row and zeroes the rest; the earlier activations are forgotten.
+        let t = tile(2, Scale::Row(5));
+        assert_eq!((t.texel(4, 5).mean, t.texel(4, 6).mean), (values[5 * 30 + 4], 0.0));
+        assert!(store.stats(0, ViewMode::Contrib(1)).is_none());
+        let old = TileKey { view: View { tensor: 0, mode: ViewMode::Contrib(1) }, level: 0, tx: 0, ty: 0 };
+        assert!(store.get(old).is_none());
     }
 
     #[test]

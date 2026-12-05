@@ -171,8 +171,11 @@ pub const HIST_BINS: usize = 256;
 /// stored. Levels from [`STORED_LEVEL`] up get a copy of the last sampled level until the
 /// pyramid is built.
 pub fn sample_stats(model: &Model, reference: Option<&Reference>, view: View) -> Result<TensorStats> {
-    let tensor = view.tensor;
-    let mut reader = Reader::with_reference(model, reference, view)?;
+    sample_stats_with(Reader::with_reference(model, reference, view)?, view.tensor)
+}
+
+/// As [`sample_stats`], of whatever `reader` reads.
+pub fn sample_stats_with(mut reader: Reader, tensor: u32) -> Result<TensorStats> {
     let geom: Geom = reader.geom;
     let count = geom.count;
     if count == 0 {

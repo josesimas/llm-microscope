@@ -52,12 +52,31 @@ impl Reference {
     }
 }
 
+/// What a tensor's weights are multiplied by in [`ViewMode::Contrib`]: the activations that
+/// met them while the model processed one token.
+#[derive(Clone, Debug)]
+pub enum Scale {
+    /// The input vector of a matrix: column `j` is multiplied by element `j`.
+    Cols(Arc<[f32]>),
+    /// A table lookup: this row was read, all others count as zero.
+    Row(u64),
+}
+
+/// The activations of one token, for every tensor that took part.
+pub struct Activations {
+    /// Distinguishes this set from earlier ones; part of [`ViewMode::Contrib`].
+    pub epoch: u32,
+    /// Indexed by tensor.
+    pub scales: Vec<Option<Scale>>,
+}
+
 /// Reads rows of one tensor view.
 pub struct Reader<'a> {
     bytes: &'a [u8],
     dtype: DType,
     /// Stored bytes and type of the tensor to subtract, for [`ViewMode::Diff`].
     minus: Option<(&'a [u8], DType)>,
+    scale: Option<Scale>,
     pub geom: Geom,
     tmp: Vec<f32>,
 }
@@ -81,9 +100,22 @@ impl<'a> Reader<'a> {
             bytes: model.tensor_bytes(meta)?,
             dtype: meta.dtype,
             minus,
+            scale: None,
             geom: Geom::new(meta, view.mode),
             tmp: Vec::new(),
         })
+    }
+
+    /// A reader whose weights are multiplied by `scale`, for [`ViewMode::Contrib`].
+    pub fn with_scale(model: &'a Model, view: View, scale: Scale) -> Result<Self> {
+        let mut reader = Self::with_reference(model, None, view)?;
+        if let Scale::Cols(x) = &scale
+            && x.len() as u64 != reader.geom.real_cols
+        {
+            anyhow::bail!("{} activations for {} columns", x.len(), reader.geom.real_cols);
+        }
+        reader.scale = Some(scale);
+        Ok(reader)
     }
 
     /// Reads weights `start..` in flattened tensor order, ignoring the view's stride.
@@ -95,6 +127,24 @@ impl<'a> Reader<'a> {
             for (o, b) in out.iter_mut().zip(&self.tmp) {
                 *o -= *b;
             }
+        }
+        let cols = self.geom.real_cols.max(1);
+        match &self.scale {
+            Some(Scale::Cols(x)) => {
+                let mut c = (start % cols) as usize;
+                for o in out.iter_mut() {
+                    *o *= x[c];
+                    c = if c + 1 == x.len() { 0 } else { c + 1 };
+                }
+            }
+            Some(Scale::Row(row)) => {
+                for (i, o) in out.iter_mut().enumerate() {
+                    if (start + i as u64) / cols != *row {
+                        *o = 0.0;
+                    }
+                }
+            }
+            None => {}
         }
         Ok(())
     }

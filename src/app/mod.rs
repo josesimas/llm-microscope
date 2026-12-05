@@ -2,6 +2,7 @@
 
 mod canvas;
 mod panels;
+mod run;
 
 use canvas::{Canvas, ViewSettings};
 use llm_microscope::layout::{self, Layout};
@@ -94,6 +95,7 @@ struct Settings {
     mapping: Mapping,
     view: ViewSettings,
     recent: Vec<String>,
+    hide_run_panel: bool,
     background_build: Option<bool>,
 }
 
@@ -114,6 +116,11 @@ pub struct Options {
     pub display: Option<String>,
     pub aggregate: Option<String>,
     pub colormap: Option<String>,
+    /// Run this prompt through the model once it is open.
+    pub prompt: Option<String>,
+    pub new_tokens: Option<usize>,
+    /// With `prompt`: select this token instead of the last one.
+    pub token: Option<usize>,
     /// With `screenshot`: wait until every tensor's zoom levels are built.
     pub wait_build: bool,
 }
@@ -128,6 +135,7 @@ struct Shot {
 pub struct App {
     doc: Option<Doc>,
     canvas: Canvas,
+    runner: run::Runner,
     settings: Settings,
     last_mapping: Mapping,
     mapping_gen: u64,
@@ -188,6 +196,7 @@ impl App {
         let mut app = Self {
             doc: None,
             canvas: Canvas::default(),
+            runner: run::Runner::default(),
             last_mapping: settings.mapping,
             settings,
             mapping_gen: 0,
@@ -211,6 +220,11 @@ impl App {
         }
         if let Some(p) = app.options.compare.clone() {
             app.compare(Some(&p), &cc.egui_ctx);
+        }
+        if let (Some(prompt), Some(doc)) = (app.options.prompt.clone(), &app.doc) {
+            app.runner.prompt = prompt;
+            app.runner.new_tokens = app.options.new_tokens.unwrap_or(app.runner.new_tokens).min(run::MAX_NEW_TOKENS);
+            app.runner.start(doc.model.clone(), &cc.egui_ctx);
         }
         if let Some(d) = &app.options.display {
             app.settings.mapping.display = match d.as_str() {
@@ -243,7 +257,13 @@ impl App {
         // Nothing to keep while the first view is still waiting to be fitted.
         let settled = !self.canvas.fit_all && self.canvas.fit_tensor.is_none();
         let (camera, selected) = (self.canvas.camera, self.selected);
+        let mut runner = std::mem::take(&mut self.runner);
+        runner.stop();
         self.load(&path, reference, ctx);
+        // The model itself is the same file, so the prompt stays; its results do not.
+        self.runner.prompt = runner.prompt;
+        self.runner.new_tokens = runner.new_tokens;
+        self.runner.chat = runner.chat;
         if self.doc.is_some() && settled {
             self.canvas.camera = camera;
             self.canvas.fit_all = false;
@@ -278,6 +298,7 @@ impl App {
         self.canvas.clear();
         self.selected = None;
         self.notice = None;
+        self.runner.reset();
         match Doc::open(path, reference, &self.cache_root, ctx, background) {
             Ok(doc) => {
                 self.error = None;
@@ -350,6 +371,7 @@ impl App {
         let Some(doc) = &self.doc else { return };
         use egui::Key;
         let (mut pan, mut zoom, mut fit, mut one, mut escape) = (egui::Vec2::ZERO, 1.0f64, false, false, false);
+        let mut token = 0i64;
         ctx.input(|i| {
             let step = if i.modifiers.shift { 400.0 } else { 80.0 };
             for (key, d) in [
@@ -370,6 +392,7 @@ impl App {
             }
             fit = i.key_pressed(Key::F) || i.key_pressed(Key::Home);
             one = i.key_pressed(Key::Num1);
+            token = i.key_pressed(Key::CloseBracket) as i64 - i.key_pressed(Key::OpenBracket) as i64;
             escape = i.key_pressed(Key::Escape);
         });
         if pan != egui::Vec2::ZERO {
@@ -390,6 +413,9 @@ impl App {
         }
         if escape {
             self.selected = None;
+        }
+        if token != 0 {
+            self.runner.step_selection(token);
         }
     }
 
@@ -418,13 +444,23 @@ impl App {
                 self.options.zoom = Some(z);
             }
         }
+        if self.runner.busy() {
+            return;
+        }
+        if let Some(t) = self.options.token.take() {
+            self.runner.step_selection(i64::MIN / 2);
+            self.runner.step_selection(t as i64);
+            return;
+        }
         let p = doc.store.progress();
         let info = self.canvas.info;
         let built = !self.options.wait_build || p.built >= p.total;
+        // Contributions are drawn from samples when zoomed out; those never become exact.
+        let sampled_ok = self.settings.mapping.display == Display::Contribution;
         let settled = built
             && info.missing_tiles == 0
             && !info.pending_uploads
-            && info.preview_tiles == 0
+            && (info.preview_tiles == 0 || sampled_ok)
             && p.stats_done >= p.total;
         shot.quiet_frames = if settled { shot.quiet_frames + 1 } else { 0 };
         let timed_out = doc.opened.elapsed().as_secs() > if self.options.wait_build { 3600 } else { 90 };
@@ -485,6 +521,14 @@ impl eframe::App for App {
         {
             self.settings.mapping.display = Display::Values;
         }
+        if let Some(doc) = &self.doc {
+            self.runner.apply(doc, &mut self.settings.mapping);
+        }
+        if self.settings.mapping.display == Display::Contribution
+            && self.doc.as_ref().is_none_or(|d| d.store.activations().is_none())
+        {
+            self.settings.mapping.display = Display::Values;
+        }
         if self.settings.mapping != self.last_mapping {
             self.last_mapping = self.settings.mapping;
             self.mapping_gen += 1;
@@ -499,6 +543,11 @@ impl eframe::App for App {
         if self.doc.is_some() {
             egui::Panel::left("tensors").default_size(290.0).show(ui, |ui| self.tensor_list(ui));
             egui::Panel::right("inspector").default_size(310.0).show(ui, |ui| self.inspector(ui));
+            if !self.settings.hide_run_panel
+                && let Some(doc) = &self.doc
+            {
+                egui::Panel::bottom("run").show(ui, |ui| self.runner.ui(ui, doc));
+            }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
             Some(doc) => self.canvas.show(

@@ -350,3 +350,16 @@ A second model can be opened as a reference. `ViewMode::Diff` subtracts it insid
 all work on the difference without further changes. Tensors are paired by name and shape
 (`pyramid::Reference`). Difference pyramids are built for the tensors on screen, not for the
 whole model in the background, and their cache files are keyed by both models.
+
+### Running a prompt (added after M6)
+
+`infer` holds a forward pass for Llama-style GGUF models (`infer::Engine`, `infer::Session`)
+and a byte-level BPE tokenizer. Weights are decoded from the mapped file per use, a row at a
+time, so no weight-sized memory is needed. For every token the session records the input
+vector of each matrix it multiplied. `ViewMode::Contrib(epoch)` multiplies a tensor's columns
+by that vector inside `pyramid::build::Reader`; `epoch` changes with the selected token so
+that tiles are not reused. Contribution views have no stored zoom levels: coarse levels are
+always sampled previews. The run panel is `src/app/run.rs`.
+
+Not covered: other architectures, sampling other than greedy, chat templates, attention
+patterns and per-neuron views.

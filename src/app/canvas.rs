@@ -8,7 +8,7 @@ use llm_microscope::camera::Camera;
 use llm_microscope::decode::{DecodeKind, decode_range};
 use llm_microscope::layout::Rect64;
 use llm_microscope::mapping::{Display, Mapping, Scope};
-use llm_microscope::pyramid::{Geom, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, ViewMode};
+use llm_microscope::pyramid::{Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode};
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -65,6 +65,8 @@ pub struct Hover {
     pub code: Option<f32>,
     /// The same weight in the model compared with.
     pub other: Option<f32>,
+    /// The activation this weight's column was multiplied by for the selected token.
+    pub input: Option<f32>,
 }
 
 /// Counters from the last frame, for the status bar and for automated screenshots.
@@ -115,10 +117,19 @@ impl Default for Canvas {
     }
 }
 
+/// The activations of the selected token for `tensor`, with the number that identifies them.
+fn activation(doc: &Doc, tensor: u32) -> Option<(u32, Scale)> {
+    let a = doc.store.activations()?;
+    Some((a.epoch, a.scales.get(tensor as usize)?.clone()?))
+}
+
 fn views_for(display: Display, tensor: u32, doc: &Doc) -> ([View; 3], usize) {
     let meta = &doc.model.tensors[tensor as usize];
     let v = |mode| View { tensor, mode };
     match display {
+        Display::Contribution if let Some((epoch, _)) = activation(doc, tensor) => {
+            ([v(ViewMode::Contrib(epoch)); 3], 1)
+        }
         Display::RgbTriples if meta.cols >= 3 => ([v(ViewMode::Rgb(0)), v(ViewMode::Rgb(1)), v(ViewMode::Rgb(2))], 3),
         Display::Codes if meta.dtype.is_quantized() => ([v(ViewMode::Codes); 3], 1),
         Display::Diff if doc.store.reference().is_some_and(|r| r.meta(tensor).is_some()) => ([v(ViewMode::Diff); 3], 1),
@@ -236,7 +247,12 @@ impl Canvas {
                     .reference()
                     .and_then(|r| read(&r.model, r.meta(t)?, DecodeKind::Values))
                     .filter(|_| mapping.display == Display::Diff);
-                self.hover = Some(Hover { tensor: t, row, col, index, value, code, other });
+                let input = match activation(doc, t).filter(|_| mapping.display == Display::Contribution) {
+                    Some((_, Scale::Cols(x))) => x.get(col as usize).copied(),
+                    Some((_, Scale::Row(r))) => Some((r == row) as u8 as f32),
+                    None => None,
+                };
+                self.hover = Some(Hover { tensor: t, row, col, index, value, code, other, input });
             }
         }
         if response.clicked() {
@@ -281,6 +297,10 @@ impl Canvas {
                 labels.push((tensor, sr));
                 if !meta.drawable() {
                     paint_unsupported(&painter, sr, &format!("{}: not supported", meta.dtype.name()));
+                    continue;
+                }
+                if mapping.display == Display::Contribution && activation(doc, tensor).is_none() {
+                    paint_unsupported(&painter, sr, "not multiplied in this run");
                     continue;
                 }
                 if mapping.display == Display::Diff

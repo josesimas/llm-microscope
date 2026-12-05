@@ -115,6 +115,10 @@ impl App {
                 ui.checkbox(&mut self.settings.view.outlines, "Tensor outlines");
                 ui.checkbox(&mut self.settings.view.values, "Weight values at high zoom");
                 ui.checkbox(&mut self.settings.view.minimap, "Minimap");
+                let mut run = !self.settings.hide_run_panel;
+                if ui.checkbox(&mut run, "Run panel").changed() {
+                    self.settings.hide_run_panel = !run;
+                }
             });
             ui.menu_button("Cache", |ui| {
                 let mut background = self.settings.background_build.unwrap_or(true);
@@ -191,6 +195,9 @@ impl App {
                             (None, _) => text += "   (padding)",
                             (_, Some(v)) => text += &format!("   value {}", format_value_exact(v)),
                             _ => {}
+                        }
+                        if let (Some(v), Some(x)) = (h.value, h.input) {
+                            text += &format!("   × input {}   = {}", format_value_exact(x), format_value_exact(v * x));
                         }
                         if let (Some(v), Some(o)) = (h.value, h.other) {
                             text += &format!("   other {}   difference {}", format_value_exact(o), format_value_exact(v - o));
@@ -303,7 +310,8 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.add_space(4.0);
             ui.strong("Display");
-            mapping_controls(ui, &mut self.settings.mapping, doc.store.reference().is_some());
+            let running = doc.store.activations().is_some();
+            mapping_controls(ui, &mut self.settings.mapping, doc.store.reference().is_some(), running);
             ui.separator();
 
             let shown = self.selected.or(self.canvas.hover.as_ref().map(|h| h.tensor));
@@ -316,7 +324,13 @@ impl App {
                     let meta = &doc.model.tensors[t as usize];
                     ui.add(egui::Label::new(RichText::new(&meta.name).monospace()).wrap());
                     let pair = doc.store.reference().map(|r| (r, r.pairs[t as usize]));
+                    let contrib = doc
+                        .store
+                        .activations()
+                        .filter(|a| a.scales.get(t as usize).is_some_and(Option::is_some))
+                        .map(|a| a.epoch);
                     let mode = match (self.settings.mapping.display, &pair) {
+                        (Display::Contribution, _) if contrib.is_some() => ViewMode::Contrib(contrib.unwrap()),
                         (Display::Codes, _) if meta.dtype.is_quantized() => ViewMode::Codes,
                         (Display::Diff, Some((_, Ok(_)))) => ViewMode::Diff,
                         _ => ViewMode::Scalar,
@@ -364,6 +378,11 @@ impl App {
                             }
                         }
                     });
+                    if matches!(mode, ViewMode::Contrib(_)) {
+                        ui.weak("Figures are of weight × input for the selected token.");
+                    } else if self.settings.mapping.display == Display::Contribution && meta.drawable() {
+                        ui.weak("This tensor was not multiplied by anything in this run.");
+                    }
                     if mode == ViewMode::Diff {
                         let same = stats.as_ref().is_some_and(|s| s.min == 0.0 && s.max == 0.0 && !s.has_nan);
                         ui.weak(match (same, stats.as_ref().is_some_and(|s| s.exact)) {
@@ -377,7 +396,7 @@ impl App {
                     if !meta.drawable() {
                         ui.weak("This tensor's type cannot be decoded, so it is not drawn.");
                     } else if let Some(s) = &stats {
-                        if !s.exact {
+                        if !s.exact && !matches!(mode, ViewMode::Contrib(_)) {
                             let state = doc.store.build_state(View { tensor: t, mode });
                             let note = match state {
                                 BuildState::Failed => "≈ from a sample; reading the full tensor failed.",
@@ -389,6 +408,7 @@ impl App {
                         let what = match mode {
                             ViewMode::Codes => "Codes",
                             ViewMode::Diff => "Differences",
+                            ViewMode::Contrib(_) => "Contributions",
                             _ => "Values",
                         };
                         histogram(ui, s, &self.settings.mapping, what);
@@ -455,7 +475,7 @@ fn format_value_exact(v: f32) -> String {
     if v != 0.0 && v.is_finite() && !(1e-4..1e6).contains(&v.abs()) { format!("{v:e}") } else { format!("{v}") }
 }
 
-fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool) {
+fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool, running: bool) {
     egui::Grid::new("mapping-grid").num_columns(2).spacing([12.0, 5.0]).show(ui, |ui| {
         ui.label("Show");
         egui::ComboBox::from_id_salt("display")
@@ -464,6 +484,7 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool) {
                 Display::RgbTriples => "RGB triples",
                 Display::Codes => "Quantization codes",
                 Display::Diff => "Difference",
+                Display::Contribution => "Contributions",
             })
             .show_ui(ui, |ui| {
                 ui.selectable_value(&mut m.display, Display::Values, "Weight values");
@@ -472,6 +493,11 @@ fn mapping_controls(ui: &mut egui::Ui, m: &mut Mapping, comparing: bool) {
                 ui.selectable_value(&mut m.display, Display::Codes, "Quantization codes").on_hover_text(
                     "The raw integers stored in quantized tensors, before scaling. Other tensors show their values.",
                 );
+                if running {
+                    ui.selectable_value(&mut m.display, Display::Contribution, "Contributions").on_hover_text(
+                        "Each weight times the activation that met it for the token selected in the run panel.",
+                    );
+                }
                 if comparing {
                     ui.selectable_value(&mut m.display, Display::Diff, "Difference")
                         .on_hover_text("Each weight of this model minus the same weight of the model compared with.");

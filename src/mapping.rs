@@ -16,6 +16,8 @@ pub enum Display {
     Codes,
     /// Each weight minus the same weight of the model compared with.
     Diff,
+    /// Each weight times the activation that met it for the token selected in the run panel.
+    Contribution,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

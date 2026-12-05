@@ -23,6 +23,9 @@ pub enum ViewMode {
     Codes,
     /// Each weight minus the same weight of the reference model.
     Diff,
+    /// Each weight times the activation that met it for one token. The number identifies the
+    /// set of activations, so that tiles of an earlier token are not reused.
+    Contrib(u32),
 }
 
 /// A tensor seen through a [`ViewMode`].
@@ -52,7 +55,7 @@ pub struct Geom {
 impl Geom {
     pub fn new(meta: &TensorMeta, mode: ViewMode) -> Self {
         let (stride, chan, kind) = match mode {
-            ViewMode::Scalar | ViewMode::Diff => (1, 0, DecodeKind::Values),
+            ViewMode::Scalar | ViewMode::Diff | ViewMode::Contrib(_) => (1, 0, DecodeKind::Values),
             ViewMode::Rgb(c) => (3, c.min(2) as u64, DecodeKind::Values),
             ViewMode::Codes => (1, 0, DecodeKind::Codes),
         };

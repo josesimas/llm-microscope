@@ -3,6 +3,7 @@
 
 pub mod camera;
 pub mod decode;
+pub mod infer;
 pub mod layout;
 pub mod mapping;
 pub mod pyramid;

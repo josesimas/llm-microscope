@@ -15,6 +15,9 @@ Usage: llm-microscope [FILE] [options]
   --screenshot PNG     save a picture of the window once loaded, then quit
   --select TEXT        fit the first tensor whose name contains TEXT
   --zoom N             screen pixels per weight (with --screenshot)
+  --prompt TEXT        run TEXT through the model and show what the last token used
+  --new-tokens N       tokens to generate after the prompt (default 12)
+  --token N            with --prompt: select token N instead of the last one
   --display MODE       values | rgb | codes | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
   --colormap NAME      grey | bluered | viridis | inferno
@@ -37,6 +40,12 @@ fn parse_args() -> Result<app::Options, String> {
             "--aggregate" => o.aggregate = Some(value("--aggregate")?),
             "--colormap" => o.colormap = Some(value("--colormap")?),
             "--wait-build" => o.wait_build = true,
+            "--prompt" => o.prompt = Some(value("--prompt")?),
+            "--new-tokens" => {
+                o.new_tokens =
+                    Some(value("--new-tokens")?.parse().map_err(|_| "--new-tokens needs a number".to_string())?)
+            }
+            "--token" => o.token = Some(value("--token")?.parse().map_err(|_| "--token needs a number".to_string())?),
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             path => o.path = Some(PathBuf::from(path)),

@@ -350,6 +350,98 @@ fn read_array(r: &mut Reader, want: bool, depth: u32) -> Result<Option<String>> 
     Ok(Some(out))
 }
 
+/// Reads one metadata value in full.
+fn read_full(r: &mut Reader, ty: u32, depth: u32) -> Result<MetaValue> {
+    Ok(match ty {
+        T_U8 => MetaValue::U8(r.take(1)?[0]),
+        T_I8 => MetaValue::I8(r.take(1)?[0] as i8),
+        T_U16 => MetaValue::U16(u16::from_le_bytes(r.array()?)),
+        T_I16 => MetaValue::I16(i16::from_le_bytes(r.array()?)),
+        T_U32 => MetaValue::U32(r.u32()?),
+        T_I32 => MetaValue::I32(i32::from_le_bytes(r.array()?)),
+        T_F32 => MetaValue::F32(f32::from_le_bytes(r.array()?)),
+        T_BOOL => MetaValue::Bool(r.take(1)?[0] != 0),
+        T_STRING => MetaValue::Str(String::from_utf8_lossy(r.string()?).into_owned()),
+        T_U64 => MetaValue::U64(r.u64()?),
+        T_I64 => MetaValue::I64(i64::from_le_bytes(r.array()?)),
+        T_F64 => MetaValue::F64(f64::from_le_bytes(r.array()?)),
+        T_ARRAY => {
+            if depth >= MAX_ARRAY_DEPTH {
+                bail!("metadata arrays nested more than {MAX_ARRAY_DEPTH} deep");
+            }
+            let ety = r.u32()?;
+            let n = r.count()?;
+            // Every element takes at least one byte.
+            r.check_plausible(n, 1, "array element")?;
+            let mut items = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                items.push(read_full(r, ety, depth + 1)?);
+            }
+            MetaValue::Array(items)
+        }
+        other => bail!("unknown metadata value type {other} at offset {}", r.pos),
+    })
+}
+
+/// Reads the metadata of a GGUF file with every value in full, including the large arrays
+/// (the tokenizer's vocabulary, for example) that [`parse`] only summarises.
+pub fn read_metadata(bytes: &[u8]) -> Result<std::collections::HashMap<String, MetaValue>> {
+    let mut r = Reader { buf: bytes, pos: 0, wide: true };
+    if r.take(4).context("not a GGUF file: too short")? != b"GGUF" {
+        bail!("not a GGUF file (bad magic)");
+    }
+    match r.u32().context("truncated GGUF header")? {
+        1 => r.wide = false,
+        2 | 3 => {}
+        v => bail!("unsupported GGUF version {v}"),
+    }
+    let _tensor_count = r.count()?;
+    let kv_count = r.count()?;
+    r.check_plausible(kv_count, 6, "metadata key/value")?;
+    let mut out = std::collections::HashMap::new();
+    for _ in 0..kv_count {
+        let key = String::from_utf8_lossy(r.string()?).into_owned();
+        let ty = r.u32()?;
+        let value = read_full(&mut r, ty, 0).with_context(|| format!("metadata {key}"))?;
+        out.insert(key, value);
+    }
+    Ok(out)
+}
+
+impl MetaValue {
+    /// The value as a number, for any numeric or boolean variant.
+    pub fn as_f64(&self) -> Option<f64> {
+        Some(match self {
+            MetaValue::U8(v) => *v as f64,
+            MetaValue::I8(v) => *v as f64,
+            MetaValue::U16(v) => *v as f64,
+            MetaValue::I16(v) => *v as f64,
+            MetaValue::U32(v) => *v as f64,
+            MetaValue::I32(v) => *v as f64,
+            MetaValue::F32(v) => *v as f64,
+            MetaValue::Bool(v) => u8::from(*v) as f64,
+            MetaValue::U64(v) => *v as f64,
+            MetaValue::I64(v) => *v as f64,
+            MetaValue::F64(v) => *v,
+            MetaValue::Str(_) | MetaValue::Array(_) => return None,
+        })
+    }
+
+    pub fn as_str(&self) -> Option<&str> {
+        match self {
+            MetaValue::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    pub fn as_array(&self) -> Option<&[MetaValue]> {
+        match self {
+            MetaValue::Array(a) => Some(a),
+            _ => None,
+        }
+    }
+}
+
 struct RawTensor {
     name: String,
     /// Innermost first, as stored.

@@ -85,6 +85,38 @@ shows it on the synthetic model.
 
 The layout is that of the open model; tensors that exist only in the other model are not shown.
 
+## Running a prompt
+
+The *Run* panel under the canvas feeds a prompt through the model with a small built-in
+forward pass, generates a few tokens (always the most likely one), and lists every token of the
+prompt and the continuation. Click a token, or step with `[` and `]`, and the canvas switches to
+*Contributions*: every weight multiplied by the activation that met it while the model
+processed that token.
+
+Weights themselves never change while a model runs; what changes is what flows through them. A
+matrix `W` turns an input vector `x` into `W·x`, and cell `W[i][j]` adds `W[i][j] · x[j]` to
+output `i`. That product is what is drawn, so strong columns are the input features that were
+active for the token, and strong cells are where an active feature met a large weight. For the
+embedding table, only the row of the token is kept.
+
+- Under the tokens, *Predicted next* lists what the model expected to follow the selected token.
+- The status bar shows the weight, its input and their product under the pointer.
+- Zoomed out, contributions are drawn from a sample of each tensor ("Sampled preview"); from
+  about 16 weights per pixel inwards every weight is read.
+- Tensors that are not matrices in the forward pass (norm gains) are hatched.
+- From the command line: `llm-microscope model.gguf --prompt "The capital of France is"`.
+  `cargo run --release --example generate -- model.gguf "Prompt" 20` prints a continuation
+  without the window.
+
+This is for looking, not for speed. Weights are decoded from the file each time they are used,
+so one token costs one pass over the whole file: about a quarter of a second for a 2B model on
+a many-core machine, and proportionally longer for larger ones. Supported are GGUF models with
+the `llama`, `qwen2` or `qwen3` architecture and a byte-level BPE tokenizer. Chat templates are
+not applied; *Chat format* wraps the prompt as one ChatML user message for models that use
+those tokens, and special tokens such as `<|im_start|>` can be typed into the prompt directly.
+The tokenizer approximates each model's word-splitting rules, so unusual text may be split
+differently from the reference implementation.
+
 ## How it stays fast
 
 The model file is memory-mapped and never loaded. The 1:1 view and the first few zoom levels are
