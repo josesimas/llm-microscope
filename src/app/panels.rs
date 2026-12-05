@@ -36,6 +36,8 @@ impl App {
     pub(super) fn menu(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         egui::MenuBar::new().ui(ui, |ui| {
+            ui.strong("LLM Microscope");
+            ui.separator();
             ui.menu_button("File", |ui| {
                 if ui.button("Open…").clicked() {
                     ui.close();

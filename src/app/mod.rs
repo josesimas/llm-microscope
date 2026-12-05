@@ -100,6 +100,7 @@ struct Settings {
     /// Playback speed of the run panel, in tokens per second.
     run_speed: Option<f32>,
     run_crossfade: Option<bool>,
+    run_pinned: bool,
     background_build: Option<bool>,
 }
 
@@ -232,6 +233,8 @@ impl App {
         // A scripted screenshot must not catch a fade half way.
         app.runner.crossfade = app.shot.is_none() && app.settings.run_crossfade.unwrap_or(true);
         app.quit_after_video = app.options.video.is_some();
+        // Scripted runs of a prompt always show the panel.
+        app.runner.pinned = app.settings.run_pinned || app.options.prompt.is_some();
         if app.options.sample_diff {
             app.open_sample_comparison(&cc.egui_ctx);
         } else if app.options.sample {
@@ -287,6 +290,7 @@ impl App {
         self.runner.chat = runner.chat;
         self.runner.speed = runner.speed;
         self.runner.crossfade = runner.crossfade;
+        self.runner.pinned = runner.pinned;
         if self.doc.is_some() && settled {
             self.canvas.camera = camera;
             self.canvas.fit_all = false;
@@ -345,7 +349,7 @@ impl App {
                     }
                     None => {}
                 }
-                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("{title} — LLM Microscope")));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("LLM Microscope — {title}")));
                 self.doc = Some(doc);
             }
             Err(e) => self.error = Some(format!("{e:#}")),
@@ -657,7 +661,13 @@ impl eframe::App for App {
             if !self.settings.hide_run_panel
                 && let Some(doc) = &self.doc
             {
-                egui::Panel::bottom("run").show(ui, |ui| self.runner.ui(ui, doc));
+                let mut out = self.runner.visible(&ctx);
+                let strip = egui::Panel::bottom("run-strip").resizable(false);
+                let panel = egui::Panel::bottom("run").resizable(false);
+                let runner = &mut self.runner;
+                egui::Panel::show_switched(ui, &mut out, strip, panel, |ui, expanded| {
+                    if expanded { runner.ui(ui, doc) } else { runner.handle(ui) }
+                });
             }
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
@@ -680,6 +690,7 @@ impl eframe::App for App {
         if self.shot.is_none() && !self.quit_after_video {
             self.settings.run_speed = Some(self.runner.speed);
             self.settings.run_crossfade = Some(self.runner.crossfade);
+            self.settings.run_pinned = self.runner.pinned;
             eframe::set_value(storage, SETTINGS_KEY, &self.settings);
         }
     }

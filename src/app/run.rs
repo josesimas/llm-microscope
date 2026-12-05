@@ -17,6 +17,8 @@ pub const MAX_NEW_TOKENS: usize = 256;
 /// Playback speed in tokens per second.
 pub const DEFAULT_SPEED: f32 = 2.0;
 const SPEEDS: std::ops::RangeInclusive<f32> = 0.1..=20.0;
+/// How long an unpinned panel stays after the pointer has left it.
+const LINGER: Duration = Duration::from_millis(600);
 
 enum State {
     Loading,
@@ -60,6 +62,18 @@ pub struct Runner {
     pub want_video: bool,
     /// Bring the selected token into view in the list on the next frame.
     reveal: bool,
+    /// Keep the panel open. Unpinned, it slides away when the pointer leaves it.
+    pub pinned: bool,
+    /// Whether the panel is out at the moment.
+    shown: bool,
+    /// Where the panel, or the strip that stands for it, was drawn.
+    rect: egui::Rect,
+    /// When the pointer left the panel.
+    away: Option<Instant>,
+    /// The prompt has the keyboard.
+    editing: bool,
+    /// A mouse button went down on the panel and is still held.
+    grabbed: bool,
     /// The token whose activations the tile store currently holds.
     applied: Option<usize>,
     epoch: u32,
@@ -83,6 +97,12 @@ impl Default for Runner {
             crossfade: true,
             want_video: false,
             reveal: false,
+            pinned: false,
+            shown: false,
+            rect: egui::Rect::NOTHING,
+            away: None,
+            editing: false,
+            grabbed: false,
             applied: None,
             epoch: 0,
             layer: None,
@@ -369,12 +389,68 @@ impl Runner {
         }
     }
 
+    /// Whether the panel is out: always when pinned, otherwise while the pointer is on it or
+    /// it is in use, and a moment longer.
+    pub fn visible(&mut self, ctx: &egui::Context) -> bool {
+        if self.pinned {
+            self.shown = true;
+            return true;
+        }
+        let over = ctx.pointer_latest_pos().is_some_and(|p| self.rect.expand(10.0).contains(p));
+        // A drag that began on the panel (the speed slider, say) holds it until released.
+        let down = ctx.input(|i| i.pointer.any_down());
+        self.grabbed = down && (self.grabbed || (over && self.shown));
+        let in_use = self.shown && (self.editing || self.grabbed || ctx.any_popup_open());
+        if over || in_use {
+            self.shown = true;
+            self.away = None;
+        } else if self.shown {
+            let since = *self.away.get_or_insert_with(Instant::now);
+            if since.elapsed() >= LINGER {
+                self.shown = false;
+                self.away = None;
+            } else {
+                ctx.request_repaint_after(LINGER - since.elapsed());
+            }
+        }
+        self.shown
+    }
+
+    /// The strip shown in place of the panel while it is slid away.
+    pub fn handle(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Run");
+            if self.busy() {
+                ui.spinner();
+            }
+            let count = self.token_count();
+            let what = if count > 0 { format!("{count} tokens  ·  ") } else { String::new() };
+            ui.weak(format!("{what}point here for the prompt, playback and attention"));
+        });
+        self.rect = ui.min_rect().with_min_x(ui.max_rect().left()).with_max_x(ui.max_rect().right());
+    }
+
     pub fn ui(&mut self, ui: &mut egui::Ui, doc: &Doc) {
+        self.contents(ui, doc);
+        self.rect = ui.min_rect().with_min_x(ui.max_rect().left()).with_max_x(ui.max_rect().right());
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, doc: &Doc) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             ui.strong("Run");
             ui.weak("Feed a prompt through the model and see, token by token, which weights it used.");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let pin = ui.selectable_label(self.pinned, "Pin").on_hover_text(
+                    "Keep this panel open. Unpinned, it slides away when the pointer leaves it and comes back \
+                     when you point at the bottom of the window.",
+                );
+                if pin.clicked() {
+                    self.pinned = !self.pinned;
+                }
+            });
         });
+        self.editing = false;
         if doc.model.format != "GGUF" {
             ui.weak("Running a model needs a GGUF file.");
             return;
@@ -393,46 +469,28 @@ impl Runner {
             );
             let edit =
                 ui.add(egui::TextEdit::singleline(&mut self.prompt).hint_text("Prompt").desired_width(f32::INFINITY));
+            self.editing = edit.has_focus();
             let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if (run.clicked() || enter) && !busy && !self.prompt.is_empty() {
                 self.start(doc.model.clone(), ui.ctx());
             }
         });
 
-        let Some(job) = &self.job else {
-            ui.weak("Works with Llama- and Qwen-style GGUF models. One token takes one pass over the whole file.");
-            return;
-        };
-        let s = job.shared.lock().unwrap();
-        ui.horizontal(|ui| match &s.state {
-            State::Loading => {
-                ui.spinner();
-                ui.label("Reading the tokenizer…");
-            }
-            State::Failed(e) => {
-                ui.colored_label(Color32::from_rgb(255, 120, 110), e);
-            }
-            State::Running | State::Done => {
-                if matches!(s.state, State::Running) {
-                    ui.spinner();
-                }
-                let mut text = format!("{} tokens", s.steps.len());
-                if s.seconds_per_token > 0.0 {
-                    text += &format!("  ·  {:.2} s per token", s.seconds_per_token);
-                }
-                ui.weak(text);
-                ui.weak("  ·  click a token, or step with [ and ]");
-                ui.separator();
-                if self.follow {
+        let snapshot = {
+            let guard = self.job.as_ref().map(|j| j.shared.lock().unwrap());
+            let count = guard.as_ref().map_or(0, |s| s.steps.len());
+            let finished = guard.as_ref().is_some_and(|s| matches!(s.state, State::Done | State::Failed(_)));
+            ui.horizontal(|ui| {
+                if self.follow && guard.is_some() {
                     if ui.button(" Pause ").clicked() {
                         self.follow = false;
                     }
                 } else if ui
-                    .button("  Play  ")
+                    .add_enabled(count > 0, egui::Button::new("  Play  "))
                     .on_hover_text("Walk through the tokens one after the other. Starts again at the end.")
                     .clicked()
                 {
-                    if self.selected.is_some_and(|i| i + 1 >= s.steps.len()) {
+                    if self.selected.is_some_and(|i| i + 1 >= count) {
                         self.selected = None;
                     }
                     self.follow = true;
@@ -446,9 +504,8 @@ impl Runner {
                 ui.checkbox(&mut self.crossfade, "Cross-fade").on_hover_text(
                     "Fade the canvas from one token's picture to the next instead of swapping them at once.",
                 );
-                let ready = matches!(s.state, State::Done | State::Failed(_)) && !s.steps.is_empty();
                 if ui
-                    .add_enabled(ready, egui::Button::new("Export video…"))
+                    .add_enabled(finished && count > 0, egui::Button::new("Export video…"))
                     .on_hover_text(
                         "Save the walk through the tokens as an MP4 file, at this speed and with this \
                          cross-fade setting. Shows the window as it is now, without the menu and status bars. \
@@ -458,11 +515,39 @@ impl Runner {
                 {
                     self.want_video = true;
                 }
-            }
-        });
-        let step = self.selected.and_then(|i| s.steps.get(i)).cloned();
-        let (texts, prompt_len) = (s.texts.clone(), s.prompt_len);
-        drop(s);
+                ui.separator();
+                match guard.as_deref() {
+                    None => {
+                        ui.weak(
+                            "Works with Llama- and Qwen-style GGUF models. One token takes one pass over the file.",
+                        );
+                    }
+                    Some(s) => match &s.state {
+                        State::Loading => {
+                            ui.spinner();
+                            ui.label("Reading the tokenizer…");
+                        }
+                        State::Failed(e) => {
+                            ui.colored_label(Color32::from_rgb(255, 120, 110), e);
+                        }
+                        State::Running | State::Done => {
+                            if matches!(s.state, State::Running) {
+                                ui.spinner();
+                            }
+                            let mut text = format!("{count} tokens");
+                            if s.seconds_per_token > 0.0 {
+                                text += &format!("  ·  {:.2} s per token", s.seconds_per_token);
+                            }
+                            ui.weak(text);
+                            ui.weak("  ·  click a token, or step with [ and ]");
+                        }
+                    },
+                }
+            });
+            let selected = self.selected;
+            guard.map(|s| (selected.and_then(|i| s.steps.get(i)).cloned(), s.texts.clone(), s.prompt_len))
+        };
+        let Some((step, texts, prompt_len)) = snapshot else { return };
         // How much the selected token looked at each token up to itself.
         let looked: Vec<f32> = step.as_ref().map(|st| st.attention.mean(self.layer, self.head)).unwrap_or_default();
 

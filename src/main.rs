@@ -68,9 +68,15 @@ fn main() -> eframe::Result {
             std::process::exit(if message.is_empty() { 0 } else { 2 });
         }
     };
+    // The microscope shown in the title bar and the task bar.
+    let icon =
+        image::load_from_memory(include_bytes!("../assets/icon.png")).expect("the icon is a valid PNG").to_rgba8();
+    let (width, height) = icon.dimensions();
+    let icon = egui::IconData { rgba: icon.into_raw(), width, height };
     let native = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("LLM Microscope")
+            .with_icon(icon)
             .with_inner_size([1400.0, 900.0])
             .with_min_inner_size([640.0, 420.0])
             .with_drag_and_drop(true),

@@ -107,6 +107,9 @@ records; Esc cancels. Every token is recorded once its picture is complete, so t
 smooth however long the tiles take to load. This needs [ffmpeg](https://ffmpeg.org) on the
 `PATH`. From the command line: `llm-microscope model.gguf --prompt "…" --video tokens.mp4`.
 
+The panel slides away when the pointer leaves it, leaving a one-line strip at the bottom of the
+window; point at the strip to bring it back. *Pin*, at the right of the panel, keeps it open.
+
 Weights themselves never change while a model runs; what changes is what flows through them. A
 matrix `W` turns an input vector `x` into `W·x`, and cell `W[i][j]` adds `W[i][j] · x[j]` to
 output `i`. That product is what is drawn, so strong columns are the input features that were
