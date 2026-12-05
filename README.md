@@ -1,6 +1,6 @@
 # LLM Microscope
 
-This is an application for visualising the weights of an LLM file. The goal is to be able to load and navigate any type of weights file (ggml/gguf, safetensors, etc) and map their weights to an image. Each weight corresponds to a pixel when fully zoomed in. As you zoom out then groups of weights are averaged together to create a pixel. The value of each weight is mapped to a 0-255 grey level with other schemes such as grouping weights in threes to create a virtual RGB pixel.
+This is an application for visualising the weights of an LLM file. The goal is to be able to load and navigate any type of weights file (ggml/gguf, safetensors, etc including quantized files) and map their weights to an image. Each weight corresponds to a pixel when fully zoomed in. As you zoom out then groups of weights are averaged together to create a pixel. The value of each weight is mapped to a 0-255 grey level with other schemes such as grouping weights in threes to create a virtual RGB pixel.
 
 ## What the weight values look like
 
