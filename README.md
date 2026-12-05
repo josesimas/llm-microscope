@@ -53,10 +53,11 @@ The *Display* panel controls the picture:
 - **Show**: weight values, RGB triples (three consecutive weights of a row become one pixel), or
   the raw quantization codes of quantized tensors.
 - **Zoomed out**: how the weights under one pixel are combined: mean, RMS, largest magnitude,
-  minimum, maximum or range. Weights are centred on zero, so their mean flattens out quickly as
-  you zoom out; RMS usually shows more structure.
+  minimum, maximum or range. RMS is the default: weights are centred on zero, so their mean
+  flattens out quickly as you zoom out. At one weight per pixel the weight itself is always
+  shown, with its sign.
 - **Colours**, **Scale**, **Width**, **Centre**, **Curve**: the colour map and the range of values
-  it spans. By default the range is ±3 standard deviations of what is on screen at the current
+  it spans. The default map is blue – white – red. By default the range is ±3 standard deviations of what is on screen at the current
   zoom level, centred on zero (or on the mean, for tensors such as norm gains that sit far from
   zero).
 - **Scale per**: one colour scale per tensor, or one for the whole model.

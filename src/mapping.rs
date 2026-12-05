@@ -85,9 +85,9 @@ impl Default for Mapping {
     fn default() -> Self {
         Self {
             display: Display::Values,
-            aggregate: Aggregate::Mean,
+            aggregate: Aggregate::Rms,
             curve: Curve::Linear,
-            colormap: Colormap::Grey,
+            colormap: Colormap::BlueRed,
             centre: Centre::Auto,
             range: RangeMode::Sigma,
             scope: Scope::Tensor,
@@ -119,9 +119,11 @@ const PREVIEW_STATS_LEVEL: u8 = 2;
 impl Mapping {
     /// The colour scale for tiles of `level` of a tensor with statistics `stats`.
     pub fn norm(&self, stats: &TensorStats, level: u8, preview: bool) -> Norm {
+        // At one weight per pixel there is nothing to aggregate: the weight itself is shown.
+        let aggregate = if level == 0 && !preview { Aggregate::Mean } else { self.aggregate };
         let level = if preview { level.min(PREVIEW_STATS_LEVEL) } else { level };
-        let m: Moments = stats.level(level).agg[self.aggregate as usize];
-        let (centre, scale) = if self.aggregate.signed() {
+        let m: Moments = stats.level(level).agg[aggregate as usize];
+        let (centre, scale) = if aggregate.signed() {
             let around_mean = match self.centre {
                 Centre::Zero => false,
                 Centre::Mean => true,
@@ -140,7 +142,7 @@ impl Mapping {
             let (lo, hi) = match self.range {
                 RangeMode::Sigma => ((m.avg - self.sigmas * m.std).max(0.0), m.avg + self.sigmas * m.std),
                 RangeMode::MinMax => {
-                    let top = match self.aggregate {
+                    let top = match aggregate {
                         Aggregate::Range => stats.max - stats.min,
                         _ => stats.max.abs().max(stats.min.abs()),
                     };
@@ -166,16 +168,8 @@ impl Mapping {
 
     #[inline]
     fn value(&self, t: &Texel, level0: bool) -> f32 {
-        if level0 {
-            // A single weight: the aggregates reduce to the value or its magnitude.
-            match self.aggregate {
-                Aggregate::Mean | Aggregate::Min | Aggregate::Max => t.mean,
-                Aggregate::Rms | Aggregate::MaxAbs => t.mean.abs(),
-                Aggregate::Range => 0.0,
-            }
-        } else {
-            self.aggregate.of(t)
-        }
+        // A level-0 texel is a single weight, shown as it is whatever the aggregate.
+        if level0 { t.mean } else { self.aggregate.of(t) }
     }
 
     #[inline]
@@ -370,6 +364,22 @@ mod tests {
     use super::*;
     use crate::pyramid::tile::Planes;
 
+    /// Mean on a grey scale, whatever the application default is.
+    fn base() -> Mapping {
+        Mapping { aggregate: Aggregate::Mean, colormap: Colormap::Grey, ..Mapping::default() }
+    }
+
+    #[test]
+    fn defaults() {
+        let m = Mapping::default();
+        assert_eq!((m.aggregate, m.colormap), (Aggregate::Rms, Colormap::BlueRed));
+        // The aggregate applies only when zoomed out: at 1:1 the signed weight is shown.
+        let s = stats(0.0, 0.02, -0.5, 0.4);
+        assert_eq!(m.norm(&s, 0, false), base().norm(&s, 0, false));
+        assert!(m.unit(m.norm(&s, 0, false), -0.03) < 0.5);
+        assert!(m.norm(&s, 1, false).lo() >= 0.0);
+    }
+
     fn stats(mean: f32, std: f32, min: f32, max: f32) -> TensorStats {
         let m = Moments { avg: mean, std };
         let abs = Moments { avg: std * 0.8, std: std * 0.6 };
@@ -384,7 +394,7 @@ mod tests {
 
     #[test]
     fn zero_centred_by_default() {
-        let m = Mapping::default();
+        let m = base();
         let n = m.norm(&stats(0.001, 0.02, -0.5, 0.4), 0, false);
         assert_eq!(n.centre, 0.0);
         assert!((n.scale - 0.06).abs() < 1e-3);
@@ -396,7 +406,7 @@ mod tests {
 
     #[test]
     fn gains_near_one_are_centred_on_their_mean() {
-        let m = Mapping::default();
+        let m = base();
         let n = m.norm(&stats(1.0, 0.05, 0.8, 1.3), 0, false);
         assert_eq!(n.centre, 1.0);
         assert!((n.scale - 0.15).abs() < 1e-4);
@@ -407,20 +417,20 @@ mod tests {
     #[test]
     fn min_max_range_and_magnitudes() {
         let s = stats(0.0, 0.02, -0.5, 0.4);
-        let m = Mapping { range: RangeMode::MinMax, ..Default::default() };
+        let m = Mapping { range: RangeMode::MinMax, ..base() };
         assert_eq!(m.norm(&s, 0, false), Norm { centre: 0.0, scale: 0.5 });
         let rms = Mapping { aggregate: Aggregate::Rms, ..m };
-        let n = rms.norm(&s, 0, false);
+        let n = rms.norm(&s, 1, false);
         assert_eq!((n.lo(), n.hi()), (0.0, 0.5));
         let sig = Mapping { aggregate: Aggregate::Rms, ..Default::default() };
-        let n = sig.norm(&s, 0, false);
+        let n = sig.norm(&s, 1, false);
         assert_eq!(n.lo(), 0.0);
         assert!((n.hi() - (0.016 + 3.0 * 0.012)).abs() < 1e-5);
     }
 
     #[test]
     fn constant_tensor_does_not_divide_by_zero() {
-        let m = Mapping::default();
+        let m = base();
         let n = m.norm(&stats(1.0, 0.0, 1.0, 1.0), 0, false);
         assert!(n.scale > 0.0);
         assert_eq!(m.unit(n, 1.0), 0.5);
@@ -428,11 +438,11 @@ mod tests {
 
     #[test]
     fn asinh_is_monotonic_and_keeps_the_ends() {
-        let m = Mapping { curve: Curve::Asinh, ..Default::default() };
+        let m = Mapping { curve: Curve::Asinh, ..base() };
         let n = Norm { centre: 0.0, scale: 1.0 };
         assert_eq!(m.unit(n, -1.0), 0.0);
         assert_eq!(m.unit(n, 1.0), 1.0);
-        assert!(m.unit(n, 0.1) > Mapping::default().unit(n, 0.1));
+        assert!(m.unit(n, 0.1) > base().unit(n, 0.1));
         let mut last = -1.0;
         for i in -10..=10 {
             let u = m.unit(n, i as f32 / 10.0);
@@ -443,7 +453,7 @@ mod tests {
 
     #[test]
     fn render_marks_nan_inf_and_padding() {
-        let m = Mapping::default();
+        let m = base();
         let n = Norm { centre: 0.0, scale: 1.0 };
         let tile = Tile {
             w: 4,
@@ -468,7 +478,7 @@ mod tests {
 
     #[test]
     fn rgb_uses_one_channel_per_tile() {
-        let m = Mapping::default();
+        let m = base();
         let n = Norm { centre: 0.0, scale: 1.0 };
         let t = |v: f32| Tile { w: 1, h: 1, level: 0, preview: false, data: TileData::Values(vec![v]) };
         let (r, g, b) = (t(1.0), t(0.0), t(-1.0));
