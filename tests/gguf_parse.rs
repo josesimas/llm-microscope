@@ -161,25 +161,25 @@ fn long_values_are_summarised() {
 
 #[test]
 fn unsupported_types_still_parse() {
-    // MXFP4 and NVFP4 have no decoder (yet); their sizes come from the GGML type table.
-    let mx = vec![9u8; 17 * 16];
+    // Q1_0 and NVFP4 have no decoder (yet); their sizes come from the GGML type table.
+    let mx = vec![9u8; 18 * 4];
     let nv = vec![3u8; 36 * 4];
     let unknown = vec![5u8; 100];
     let f = vec![0u8; 8];
     let bytes = build(
         &[],
         &[
-            ("mx", &[2, 256], 39, &mx),
+            ("mx", &[2, 256], 41, &mx),
             ("nv", &[256], 40, &nv),
             ("mystery", &[10, 10], 999, &unknown),
             ("tail", &[2], 0, &f),
         ],
     );
     let (t, _) = parse(&bytes, 0).unwrap();
-    assert_eq!(t[0].dtype, DType::Unsupported(39));
-    assert_eq!(t[0].byte_len, 272);
+    assert_eq!(t[0].dtype, DType::Unsupported(41));
+    assert_eq!(t[0].byte_len, 72);
     assert!(!t[0].drawable());
-    assert_eq!(t[0].dtype.name(), "MXFP4");
+    assert_eq!(t[0].dtype.name(), "Q1_0");
     assert_eq!(t[1].dtype, DType::Unsupported(40));
     assert_eq!(t[1].byte_len, 144);
     // Unknown id: sized up to the next tensor (100 bytes padded to 128).
@@ -211,7 +211,8 @@ fn type_names() {
     assert_eq!(gguf::dtype_from_ggml(9), DType::Unsupported(9));
     assert_eq!(gguf::dtype_from_ggml(23), DType::IQ4_XS);
     assert_eq!(gguf::dtype_from_ggml(35), DType::TQ2_0);
-    assert_eq!(gguf::dtype_from_ggml(39), DType::Unsupported(39));
+    assert_eq!(gguf::dtype_from_ggml(39), DType::MXFP4);
+    assert_eq!(gguf::dtype_from_ggml(40), DType::Unsupported(40));
 }
 
 /// The block sizes in `DType::block` agree with the GGML table used by the parser.
@@ -440,7 +441,7 @@ fn bad_tensor_infos_are_rejected() {
     assert!(parse(&bytes, 0).is_err());
 
     // Unsupported type with a huge shape still parses, sized to end of file.
-    let bytes = build(&[], &[("mx", &[1 << 40, 256], 39, &[0u8; 10])]);
+    let bytes = build(&[], &[("mx", &[1 << 40, 256], 41, &[0u8; 10])]);
     let (t, _) = parse(&bytes, 0).unwrap();
     assert_eq!(t[0].offset + t[0].byte_len, bytes.len() as u64);
 }

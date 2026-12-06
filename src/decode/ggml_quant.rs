@@ -48,6 +48,7 @@ pub fn dequantize_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::Q6_K => deq_q6_k(src, dst),
         DType::Q8_K => deq_q8_k(src, dst),
         DType::IQ4_NL => iq4_nl(src, dst, |d, q| d * KVALUES_IQ4NL[q as usize] as f32),
+        DType::MXFP4 => mxfp4(src, dst, |d, q| KVALUES_MXFP4[q as usize] as f32 * d),
         DType::IQ4_XS => iq4_xs(src, dst, |dl, q| dl * KVALUES_IQ4NL[q as usize] as f32),
         DType::TQ1_0 => tq1_0(src, dst, |d, q| (q as i16 - 1) as f32 * d),
         DType::TQ2_0 => tq2_0(src, dst, |d, q| (q as i8 - 1) as f32 * d),
@@ -87,6 +88,7 @@ pub fn codes_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::Q6_K => codes_q6_k(src, dst),
         DType::Q8_K => codes_q8_k(src, dst),
         DType::IQ4_NL => iq4_nl(src, dst, |_, q| q as f32),
+        DType::MXFP4 => mxfp4(src, dst, |_, q| q as f32),
         DType::IQ4_XS => iq4_xs(src, dst, |_, q| q as f32),
         DType::TQ1_0 => tq1_0(src, dst, |_, q| q as f32),
         DType::TQ2_0 => tq2_0(src, dst, |_, q| q as f32),
@@ -110,6 +112,27 @@ macro_rules! blocks {
     ($src:expr, $dst:expr, $b:literal, $n:literal) => {
         $src.as_chunks::<$b>().0.iter().zip($dst.as_chunks_mut::<$n>().0.iter_mut())
     };
+}
+
+/// The sixteen values an MXFP4 weight can take, doubled: a sign bit over 0, ½, 1, 1½, 2, 3, 4, 6.
+const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
+
+/// Half of the power of two an MXFP4 block is scaled by: `2^(e - 128)`.
+fn mxfp4_scale(e: u8) -> f32 {
+    f32::from_bits(if e < 2 { 0x0020_0000 << e } else { (e as u32 - 1) << 23 })
+}
+
+/// `block_mxfp4 { u8 e; u8 qs[16]; }`: one shared exponent and a 4-bit code per weight, the
+/// index into [`KVALUES_MXFP4`]. `each(scale, code)` gives what is stored for a weight.
+fn mxfp4(src: &[u8], dst: &mut [f32], each: impl Fn(f32, u8) -> f32) {
+    for (b, y) in blocks!(src, dst, 17, 32) {
+        let d = mxfp4_scale(b[0]);
+        for j in 0..16 {
+            let q = b[1 + j];
+            y[j] = each(d, q & 0x0F);
+            y[j + 16] = each(d, q >> 4);
+        }
+    }
 }
 
 /// `block_q4_0 { f16 d; u8 qs[16]; }`
@@ -854,6 +877,21 @@ mod tests {
         assert_eq!(y[1], -4.0);
         codes_blocks(DType::Q4_0, &b, &mut y);
         assert_eq!((y[0], y[16], y[1]), (0.0, 15.0, 0.0));
+    }
+
+    #[test]
+    fn mxfp4_by_hand() {
+        let mut b = vec![0u8; 17];
+        b[0] = 127; // scale 2^-1
+        b[1] = 0xF7; // weight 0: code 7 -> 12; weight 16: code 15 -> -12
+        b[2] = 0x91; // weight 1: code 1 -> 1; weight 17: code 9 -> -1
+        let mut y = [0f32; 32];
+        dequantize_blocks(DType::MXFP4, &b, &mut y);
+        assert_eq!((y[0], y[16], y[1], y[17], y[2]), (6.0, -6.0, 0.5, -0.5, 0.0));
+        codes_blocks(DType::MXFP4, &b, &mut y);
+        assert_eq!((y[0], y[16], y[1], y[17]), (7.0, 15.0, 1.0, 9.0));
+        assert_eq!((mxfp4_scale(128), mxfp4_scale(2), mxfp4_scale(1)), (1.0, 2f32.powi(-126), 2f32.powi(-127)));
+        assert_eq!(mxfp4_scale(0), 2f32.powi(-128));
     }
 
     #[test]
