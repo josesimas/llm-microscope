@@ -583,12 +583,12 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
 
         ui.label("Darkest").on_hover_text("How bright the darkest point of the picture is.");
         ui.add(egui::Slider::new(&mut m.darkest, 0.0..=0.9)).on_hover_text(
-            "The brightness of the darkest point of the picture: 0 is black. Brightness then works on the range              from here up to white.",
+            "The brightness of the darkest point of the picture: 0 is black. Brightness then works on the range from here up to white.",
         );
         ui.end_row();
 
         ui.label("Brightness");
-        ui.add(egui::Slider::new(&mut m.brightness, 0.4..=2.5).logarithmic(true))
+        ui.add(egui::Slider::new(&mut m.brightness, 0.4..=5.0).logarithmic(true))
             .on_hover_text("Lightens or darkens the whole picture, in the flat and the 3D view.");
         ui.end_row();
         gap(ui);
