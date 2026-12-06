@@ -109,6 +109,25 @@ pub struct Step {
     pub inputs: Vec<(u32, Scale)>,
     /// The most likely next tokens with their probabilities, best first.
     pub top: Vec<(u32, f32)>,
+    /// The token's vector as it leaves each block, `layers × width` numbers.
+    pub residual: Vec<f32>,
+    /// Per block, how large what attention and the feed-forward network added to the token's
+    /// vector was, relative to the vector they added it to.
+    pub updates: Vec<[f32; 2]>,
+}
+
+/// What the model would predict from a token's vector part-way through the blocks.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct LensCell {
+    /// The most likely next token, and its probability.
+    pub top: u32,
+    pub p_top: f32,
+    /// The probability of the token asked about.
+    pub p_target: f32,
+}
+
+fn norm(x: &[f32]) -> f32 {
+    x.iter().map(|v| v * v).sum::<f32>().sqrt()
 }
 
 impl Engine {
@@ -202,6 +221,31 @@ impl Engine {
         Ok(Self { model, cfg, tokenizer, blocks, embed, out_norm, output })
     }
 
+    /// The table that turns tokens into vectors.
+    pub fn embedding(&self) -> u32 {
+        self.embed
+    }
+
+    /// The matrix that brings the feed-forward features of a block back to the model's width.
+    /// Its columns are the block's neurons.
+    pub fn ffn_down(&self, block: usize) -> Option<u32> {
+        self.blocks.get(block).map(|b| b.down)
+    }
+
+    /// The feed-forward neuron a weight belongs to, as block and number: the column of the
+    /// block's down matrix, or the row of its up or gate matrix.
+    pub fn neuron_at(&self, tensor: u32, row: u64, col: u64) -> Option<(usize, usize)> {
+        self.blocks.iter().enumerate().find_map(|(i, b)| {
+            if tensor == b.down {
+                Some((i, col as usize))
+            } else if tensor == b.up || tensor == b.gate {
+                Some((i, row as usize))
+            } else {
+                None
+            }
+        })
+    }
+
     fn vector(&self, tensor: u32) -> Result<Vec<f32>> {
         let meta = &self.model.tensors[tensor as usize];
         let mut out = vec![0.0; meta.count as usize];
@@ -248,6 +292,77 @@ impl Engine {
             out.extend(piece.iter().zip(gain).map(|(v, g)| v * scale * g));
         }
         out
+    }
+
+    /// The logit lens: for each of the `width`-long vectors in `residuals`, taken from anywhere
+    /// between the blocks, what the output end of the model makes of it. `targets` names, per
+    /// vector, a token whose probability is wanted as well.
+    pub fn lens(&self, residuals: &[f32], targets: &[u32]) -> Result<Vec<LensCell>> {
+        #[derive(Clone, Copy)]
+        struct Acc {
+            best: f32,
+            top: u32,
+            /// The sum of exp(logit) so far is `sum × exp(peak)`.
+            peak: f32,
+            sum: f64,
+            target: f32,
+        }
+        let h = self.rms_norm(residuals, &self.vector(self.out_norm)?);
+        let meta = &self.model.tensors[self.output as usize];
+        let (rows, cols) = (meta.rows as usize, meta.cols as usize);
+        let count = targets.len();
+        if h.len() != count * cols {
+            bail!("{} numbers for {count} vectors of {cols}", h.len());
+        }
+        let bytes = self.model.tensor_bytes(meta)?;
+        let empty =
+            Acc { best: f32::NEG_INFINITY, top: 0, peak: f32::NEG_INFINITY, sum: 0.0, target: f32::NEG_INFINITY };
+        let accs = (0..rows)
+            .into_par_iter()
+            .try_fold(
+                || (vec![0f32; cols], vec![empty; count]),
+                |(mut w, mut accs), r| -> Result<_> {
+                    decode_range(bytes, meta.dtype, DecodeKind::Values, (r * cols) as u64, &mut w)?;
+                    for ((a, x), &target) in accs.iter_mut().zip(h.chunks_exact(cols)).zip(targets) {
+                        let v = dot(&w, x);
+                        if v > a.best {
+                            (a.best, a.top) = (v, r as u32);
+                        }
+                        if v > a.peak {
+                            a.sum = a.sum * ((a.peak - v) as f64).exp() + 1.0;
+                            a.peak = v;
+                        } else {
+                            a.sum += ((v - a.peak) as f64).exp();
+                        }
+                        if target as usize == r {
+                            a.target = v;
+                        }
+                    }
+                    Ok((w, accs))
+                },
+            )
+            .map(|r| r.map(|(_, accs)| accs))
+            .try_reduce(
+                || vec![empty; count],
+                |mut a, b| {
+                    for (a, b) in a.iter_mut().zip(&b) {
+                        let peak = a.peak.max(b.peak);
+                        let part = |x: &Acc| if x.sum > 0.0 { x.sum * ((x.peak - peak) as f64).exp() } else { 0.0 };
+                        a.sum = part(a) + part(b);
+                        a.peak = peak;
+                        if b.best > a.best || (b.best == a.best && b.top < a.top) {
+                            (a.best, a.top) = (b.best, b.top);
+                        }
+                        a.target = a.target.max(b.target);
+                    }
+                    Ok(a)
+                },
+            )?;
+        let share = |a: &Acc, v: f32| (((v - a.peak) as f64).exp() / a.sum.max(1e-300)) as f32;
+        Ok(accs
+            .iter()
+            .map(|a| LensCell { top: a.top, p_top: share(a, a.best), p_target: share(a, a.target) })
+            .collect())
     }
 
     /// Rotates one head's vector to position `pos`.
@@ -320,7 +435,14 @@ impl Session {
         }
         let mut steps: Vec<Step> = tokens
             .iter()
-            .map(|&token| Step { token, attention: Attention::default(), inputs: Vec::new(), top: Vec::new() })
+            .map(|&token| Step {
+                token,
+                attention: Attention::default(),
+                inputs: Vec::new(),
+                top: Vec::new(),
+                residual: Vec::with_capacity(cfg.layers * d),
+                updates: Vec::with_capacity(cfg.layers),
+            })
             .collect();
         for (i, step) in steps.iter_mut().enumerate() {
             let seen = self.len + i + 1;
@@ -410,6 +532,8 @@ impl Session {
             }
             record(&mut steps, b.o, &mixed, cfg.heads * hd);
             let attn = e.matmul(b.o, b.o_bias, &mixed, n)?;
+            let attn_share: Vec<f32> =
+                x.chunks_exact(d).zip(attn.chunks_exact(d)).map(|(x, a)| norm(a) / norm(x).max(1e-20)).collect();
             x.iter_mut().zip(&attn).for_each(|(x, a)| *x += a);
 
             // ---- feed-forward ----
@@ -421,7 +545,14 @@ impl Session {
             let act: Vec<f32> = gate.iter().zip(&up).map(|(g, u)| g / (1.0 + (-g).exp()) * u).collect();
             record(&mut steps, b.down, &act, act.len() / n);
             let ffn = e.matmul(b.down, None, &act, n)?;
+            for (i, step) in steps.iter_mut().enumerate() {
+                let (xi, fi) = (&x[i * d..(i + 1) * d], &ffn[i * d..(i + 1) * d]);
+                step.updates.push([attn_share[i], norm(fi) / norm(xi).max(1e-20)]);
+            }
             x.iter_mut().zip(&ffn).for_each(|(x, f)| *x += f);
+            for (step, xi) in steps.iter_mut().zip(x.chunks_exact(d)) {
+                step.residual.extend_from_slice(xi);
+            }
         }
         self.len += n;
 
@@ -563,6 +694,26 @@ mod tests {
         for (tensor, scale) in &step.inputs[1..] {
             let Scale::Cols(x) = scale else { panic!("matrix inputs are column vectors") };
             assert_eq!(x.len() as u64, engine.model.tensors[*tensor as usize].cols);
+        }
+    }
+
+    #[test]
+    fn lens_of_the_last_block_is_the_prediction() {
+        let (_dir, engine) = tiny("llama", false);
+        let mut session = Session::new(engine.clone());
+        let steps = session.feed(&[1, 2, 3]).unwrap();
+        let (layers, d) = (engine.cfg.layers, engine.cfg.width);
+        for step in &steps {
+            assert_eq!((step.residual.len(), step.updates.len()), (layers * d, layers));
+            assert!(step.updates.iter().all(|u| u[0] > 0.0 && u[1] > 0.0));
+            let targets = vec![step.top[1].0; layers];
+            let cells = engine.lens(&step.residual, &targets).unwrap();
+            // After the last block the lens is the model's own answer.
+            let last = cells[layers - 1];
+            assert_eq!(last.top, step.top[0].0);
+            assert!((last.p_top - step.top[0].1).abs() < 1e-4, "{} {}", last.p_top, step.top[0].1);
+            assert!((last.p_target - step.top[1].1).abs() < 1e-4);
+            assert!(cells.iter().all(|c| c.p_top >= c.p_target && c.p_top <= 1.0001));
         }
     }
 

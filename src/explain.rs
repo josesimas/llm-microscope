@@ -91,7 +91,7 @@ const ROLES: &[Role] = &[
 ];
 
 /// The part of a tensor's name that says what it is: without its block and without `.weight`.
-fn short_name(name: &str) -> &str {
+pub fn short_name(name: &str) -> &str {
     let rest = match block_of(name) {
         Some((prefix, _)) => {
             let after = name[prefix.len()..].trim_start_matches('.');

@@ -21,6 +21,9 @@ pub enum ViewMode {
     Rgb(u8),
     /// Raw quantization codes instead of reconstructed values.
     Codes,
+    /// How far apart the values of neighbouring codes are, around each weight: the scale the
+    /// quantizer chose for the weight's block.
+    Steps,
     /// Each weight minus the same weight of the reference model.
     Diff,
     /// Each weight times the activation that met it for one token. The number identifies the

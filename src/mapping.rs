@@ -14,6 +14,8 @@ pub enum Display {
     Values,
     /// Raw quantization codes of block-quantized tensors.
     Codes,
+    /// The size of one quantization step around each weight of a block-quantized tensor.
+    Steps,
     /// Each weight minus the same weight of the model compared with.
     Diff,
     /// Each weight times the activation that met it for the token selected in the run panel.

@@ -117,6 +117,11 @@ impl App {
                 ui.checkbox(&mut self.settings.view.values, "Weight values at high zoom");
                 ui.checkbox(&mut self.settings.view.minimap, "Minimap");
                 ui.separator();
+                ui.checkbox(&mut self.analysis.open, "Analysis window").on_hover_text(
+                    "Charts worked out on request: the logit lens, figures across the blocks, one neuron over the \
+                     text, the strength of rows and columns, singular values and a map of the token embedding.",
+                );
+                ui.separator();
                 ui.checkbox(&mut self.settings.view.columns, "3D columns");
                 ui.checkbox(&mut self.settings.view.lines, "3D: lines instead of columns");
                 ui.menu_button("Arrangement", |ui| {
@@ -366,6 +371,7 @@ impl App {
                     let mode = match (self.settings.mapping.display, &pair) {
                         (Display::Contribution, _) if contrib.is_some() => ViewMode::Contrib(contrib.unwrap()),
                         (Display::Codes, _) if meta.dtype.is_quantized() => ViewMode::Codes,
+                        (Display::Steps, _) if meta.dtype.is_quantized() => ViewMode::Steps,
                         (Display::Diff, Some((_, Ok(_)))) => ViewMode::Diff,
                         _ => ViewMode::Scalar,
                     };
@@ -443,6 +449,7 @@ impl App {
                         ui.add_space(4.0);
                         let what = match mode {
                             ViewMode::Codes => "Codes",
+                            ViewMode::Steps => "Quantization steps",
                             ViewMode::Diff => "Differences",
                             ViewMode::Contrib(_) => "Contributions",
                             _ => "Values",
@@ -526,6 +533,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
             .selected_text(match m.display {
                 Display::Values => "Weight values",
                 Display::Codes => "Quantization codes",
+                Display::Steps => "Quantization steps",
                 Display::Diff => "Difference",
                 Display::Contribution => "Contributions",
             })
@@ -533,6 +541,11 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 ui.selectable_value(&mut m.display, Display::Values, "Weight values");
                 ui.selectable_value(&mut m.display, Display::Codes, "Quantization codes").on_hover_text(
                     "The raw integers stored in quantized tensors, before scaling. Other tensors show their values.",
+                );
+                ui.selectable_value(&mut m.display, Display::Steps, "Quantization steps").on_hover_text(
+                    "For quantized tensors: how far apart the values of two neighbouring codes are around each \
+                     weight, which is the scale the quantizer chose for that group of weights. Bright groups had to \
+                     stretch to fit a large weight, and are stored more coarsely. Other tensors show their values.",
                 );
                 if running {
                     ui.selectable_value(&mut m.display, Display::Contribution, "Contributions").on_hover_text(

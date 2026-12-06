@@ -1,6 +1,7 @@
 //! The application window: menu, panels, canvas and the glue between them.
 
 mod canvas;
+mod insight;
 mod panels;
 mod run;
 mod scene;
@@ -148,7 +149,9 @@ impl Doc {
             .tensors
             .iter()
             .enumerate()
-            .filter(|(_, t)| t.drawable() && (mode != ViewMode::Codes || t.dtype.is_quantized()))
+            .filter(|(_, t)| {
+                t.drawable() && (!matches!(mode, ViewMode::Codes | ViewMode::Steps) || t.dtype.is_quantized())
+            })
             .filter_map(|(i, t)| Some((t.count, self.store.stats(self.view(i as u32, mode))?)))
             .collect();
         let stats = if parts.is_empty() {
@@ -208,6 +211,12 @@ pub struct Options {
     pub arrangement: Option<String>,
     /// Open the explanation of the block with this name.
     pub explain: Option<String>,
+    /// Open the Analysis window on the tab with this name.
+    pub analysis: Option<String>,
+    /// With `analysis`: the token to look up in the embedding map.
+    pub find: Option<String>,
+    /// With `analysis`: block and number of the neuron to trace.
+    pub neuron: Option<(usize, usize)>,
     /// With `select`: pick out the weights of that tensor between these two values.
     pub highlight: Option<(f32, f32)>,
     /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
@@ -228,6 +237,7 @@ pub struct App {
     canvas: Canvas,
     scene: scene::Scene,
     runner: run::Runner,
+    analysis: insight::Analysis,
     settings: Settings,
     last_mapping: Mapping,
     mapping_gen: u64,
@@ -301,6 +311,7 @@ impl App {
             canvas: Canvas::default(),
             scene: scene::Scene::default(),
             runner: run::Runner::default(),
+            analysis: insight::Analysis::default(),
             last_mapping: settings.mapping,
             settings,
             mapping_gen: 0,
@@ -369,6 +380,7 @@ impl App {
             }
             app.settings.mapping.display = match d.as_str() {
                 "codes" => Display::Codes,
+                "steps" => Display::Steps,
                 "diff" => Display::Diff,
                 _ => Display::Values,
             };
@@ -442,6 +454,7 @@ impl App {
         self.selected = None;
         self.notice = None;
         self.runner.reset();
+        self.analysis.reset();
         match Doc::open(path, reference, &self.cache_root, ctx, background) {
             Ok(doc) => {
                 self.error = None;
@@ -519,6 +532,7 @@ impl App {
         use egui::Key;
         let (mut pan, mut zoom, mut fit, mut one, mut escape) = (egui::Vec2::ZERO, 1.0f64, false, false, false);
         let mut token = 0i64;
+        let mut neuron = false;
         ctx.input(|i| {
             let step = if i.modifiers.shift { 400.0 } else { 80.0 };
             for (key, d) in [
@@ -541,7 +555,14 @@ impl App {
             one = i.key_pressed(Key::Num1);
             token = i.key_pressed(Key::CloseBracket) as i64 - i.key_pressed(Key::OpenBracket) as i64;
             escape = i.key_pressed(Key::Escape);
+            neuron = i.key_pressed(Key::N);
         });
+        if neuron
+            && let Some(h) = &self.canvas.hover
+            && let Some((block, n)) = self.runner.engine().and_then(|e| e.neuron_at(h.tensor, h.row, h.col))
+        {
+            self.analysis.trace_neuron(block, n);
+        }
         if pan != egui::Vec2::ZERO {
             self.canvas.camera.pan_pixels(pan.x as f64, pan.y as f64);
         }
@@ -612,6 +633,7 @@ impl App {
             && info.missing_tiles == 0
             && !info.pending_uploads
             && (info.preview_tiles == 0 || sampled_ok)
+            && !self.analysis.busy()
             && p.stats_done >= p.total;
         shot.quiet_frames = if settled { shot.quiet_frames + 1 } else { 0 };
         let timed_out = doc.opened.elapsed().as_secs() > if self.options.wait_build { 3600 } else { 90 };
@@ -830,6 +852,26 @@ impl eframe::App for App {
             ),
             None => self.welcome(ui),
         });
+
+        if let Some(name) = self.options.analysis.take() {
+            match insight::Tab::named(&name) {
+                Some(tab) => {
+                    self.analysis.tab = tab;
+                    self.analysis.open = true;
+                    self.analysis.eager = true;
+                    if let Some(find) = self.options.find.take() {
+                        self.analysis.query = find;
+                    }
+                    if let Some(neuron) = self.options.neuron.take() {
+                        self.analysis.trace = neuron;
+                    }
+                }
+                None => eprintln!("--analysis: no tab is called {name}"),
+            }
+        }
+        if let Some(doc) = &self.doc {
+            self.analysis.show(&ctx, doc, &self.runner, self.selected);
+        }
 
         self.record(&ctx);
         self.scripted_shot(&ctx);

@@ -274,13 +274,15 @@ pub(super) fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> 
         // All weights in order of value: whatever the display shows of any tensor.
         let mode = match display {
             Display::Contribution if let Some(a) = doc.store.activations() => ViewMode::Contrib(a.epoch),
-            Display::Codes if doc.model.tensors.iter().any(|t| t.drawable() && t.dtype.is_quantized()) => {
-                ViewMode::Codes
+            Display::Codes | Display::Steps
+                if doc.model.tensors.iter().any(|t| t.drawable() && t.dtype.is_quantized()) =>
+            {
+                if display == Display::Codes { ViewMode::Codes } else { ViewMode::Steps }
             }
             Display::Diff if doc.store.reference().is_some() => ViewMode::Diff,
             _ => ViewMode::Scalar,
         };
-        return if rgb && mode.rgb(0) != mode {
+        return if rgb && mode.rgb(0) != mode && mode != ViewMode::Steps {
             ([v(mode.rgb(0)), v(mode.rgb(1)), v(mode.rgb(2))], 3)
         } else {
             ([v(mode); 3], 1)
@@ -289,11 +291,12 @@ pub(super) fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> 
     let mode = match display {
         Display::Contribution if let Some((epoch, _)) = activation(doc, tensor) => ViewMode::Contrib(epoch),
         Display::Codes if meta.dtype.is_quantized() => ViewMode::Codes,
+        Display::Steps if meta.dtype.is_quantized() => ViewMode::Steps,
         Display::Diff if doc.store.reference().is_some_and(|r| r.meta(tensor).is_some()) => ViewMode::Diff,
         _ => ViewMode::Scalar,
     };
     // Codes have no RGB-triple view: `rgb` leaves them as they are.
-    if rgb && (meta.cols >= 3 || doc.layout.wrap >= 3) && mode.rgb(0) != mode {
+    if rgb && (meta.cols >= 3 || doc.layout.wrap >= 3) && mode.rgb(0) != mode && mode != ViewMode::Steps {
         ([v(mode.rgb(0)), v(mode.rgb(1)), v(mode.rgb(2))], 3)
     } else {
         ([v(mode); 3], 1)

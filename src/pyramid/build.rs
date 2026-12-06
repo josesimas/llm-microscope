@@ -84,7 +84,12 @@ pub struct Reader<'a> {
     wide: Vec<f32>,
     /// Read from here instead of from a tensor.
     sorted: Option<Arc<Sorted>>,
+    /// Give the quantization step around each weight instead of the weight.
+    steps: bool,
 }
+
+/// Weights that share one quantization scale in every block-quantized type, at least.
+const STEP_GROUP: u64 = 16;
 
 impl<'a> Reader<'a> {
     pub fn new(model: &'a Model, view: View) -> Result<Self> {
@@ -110,6 +115,7 @@ impl<'a> Reader<'a> {
             tmp: Vec::new(),
             wide: Vec::new(),
             sorted: None,
+            steps: view.mode == ViewMode::Steps,
         })
     }
 
@@ -124,6 +130,7 @@ impl<'a> Reader<'a> {
             tmp: Vec::new(),
             wide: Vec::new(),
             sorted: Some(sorted),
+            steps: false,
         }
     }
 
@@ -144,6 +151,9 @@ impl<'a> Reader<'a> {
         if let Some(sorted) = &self.sorted {
             sorted.read(start, out);
             return Ok(());
+        }
+        if self.steps {
+            return self.read_steps(start, out);
         }
         decode_range(self.bytes, self.dtype, self.geom.kind, start, out)?;
         if let Some((bytes, dtype)) = self.minus {
@@ -170,6 +180,42 @@ impl<'a> Reader<'a> {
                 }
             }
             None => {}
+        }
+        Ok(())
+    }
+
+    /// For [`ViewMode::Steps`]: per group of [`STEP_GROUP`] weights, how much the value changes
+    /// from one code to the next, found by fitting a line through the group's codes and values.
+    /// Zero where all codes of a group are the same.
+    fn read_steps(&mut self, start: u64, out: &mut [f32]) -> Result<()> {
+        let count = self.geom.count;
+        let from = start / STEP_GROUP * STEP_GROUP;
+        let to = (start + out.len() as u64).div_ceil(STEP_GROUP).saturating_mul(STEP_GROUP).min(count);
+        let len = (to.saturating_sub(from)) as usize;
+        let mut values = vec![0f32; len];
+        self.tmp.resize(len, 0.0);
+        decode_range(self.bytes, self.dtype, DecodeKind::Values, from, &mut values)?;
+        decode_range(self.bytes, self.dtype, DecodeKind::Codes, from, &mut self.tmp)?;
+        let group = STEP_GROUP as usize;
+        for (g, (v, c)) in values.chunks(group).zip(self.tmp.chunks(group)).enumerate() {
+            let n = v.len() as f64;
+            let (mut sc, mut sv, mut scc, mut scv) = (0f64, 0f64, 0f64, 0f64);
+            for (&v, &c) in v.iter().zip(c) {
+                let (v, c) = (v as f64, c as f64);
+                sc += c;
+                sv += v;
+                scc += c * c;
+                scv += c * v;
+            }
+            let spread = n * scc - sc * sc;
+            let step = if spread > 0.0 { ((n * scv - sc * sv) / spread).abs() as f32 } else { 0.0 };
+            // The part of this group that was asked for.
+            let first = from + (g * group) as u64;
+            let lo = first.max(start);
+            let hi = (first + v.len() as u64).min(start + out.len() as u64);
+            if lo < hi {
+                out[(lo - start) as usize..(hi - start) as usize].fill(step);
+            }
         }
         Ok(())
     }

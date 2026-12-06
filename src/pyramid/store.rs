@@ -397,7 +397,7 @@ impl Inner {
         let started = std::time::Instant::now();
         let activations = self.activations.lock().unwrap().clone();
         let takes_part = |t: usize| match mode {
-            ViewMode::Codes => self.model.tensors[t].dtype.is_quantized(),
+            ViewMode::Codes | ViewMode::Steps => self.model.tensors[t].dtype.is_quantized(),
             ViewMode::Diff => self.reference.as_ref().is_some_and(|r| r.pairs[t].is_ok()),
             ViewMode::Contrib(_) => activations.as_ref().is_some_and(|a| a.scales.get(t).is_some_and(Option::is_some)),
             _ => true,

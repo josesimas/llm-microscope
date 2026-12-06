@@ -23,9 +23,12 @@ Usage: llm-microscope [FILE] [options]
   --background NAME    dark | white | sweep
   --arrangement NAME   logical | physical | sorted
   --explain NAME       open the explanation of a block or tensor, for example blk.12
+  --analysis TAB       open the Analysis window: lens | profile | trace | rows | singular | map
+  --find TEXT          with --analysis map: the token to look up
+  --neuron BLOCK:N     with --analysis trace: the neuron to trace
   --highlight LO:HI    with --select: pick out that tensor's weights from LO up to HI
   --video MP4          with --prompt: save the walk through the tokens as a video, then quit
-  --display MODE       values | rgb | codes | diff
+  --display MODE       values | rgb | codes | steps | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
   --colormap NAME      grey | bluered | purple | brown | spectral | viridis | inferno | magma |
                        plasma | cividis | turbo | hot | rgb
@@ -59,6 +62,13 @@ fn parse_args() -> Result<app::Options, String> {
             "--background" => o.background = Some(value("--background")?),
             "--arrangement" => o.arrangement = Some(value("--arrangement")?),
             "--explain" => o.explain = Some(value("--explain")?),
+            "--analysis" => o.analysis = Some(value("--analysis")?),
+            "--find" => o.find = Some(value("--find")?),
+            "--neuron" => {
+                let text = value("--neuron")?;
+                let ends = text.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                o.neuron = Some(ends.ok_or("--neuron needs a block and a number, as in 12:345")?);
+            }
             "--highlight" => {
                 let text = value("--highlight")?;
                 let ends = text.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));

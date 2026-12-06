@@ -229,3 +229,27 @@ been processed, the view is drawn from a sample of its weights and the status ba
   placeholders.
 
 Not supported yet: PyTorch pickle files, NumPy, ONNX and legacy GGML (pre-GGUF) files. See `docs/implementation-plan.md`.
+
+## Analysis
+
+**View → Analysis window** opens a window of charts that are worked out on request:
+
+- **Logit lens** – after a run: a grid of tokens × blocks naming what the model would say next
+  if it stopped after each block, coloured by the probability of its final answer.
+- **Depth profile** – one point per block: weight size, outliers, how much attention and the
+  feed-forward network changed the selected token's vector, or the difference from the model
+  compared with.
+- **Neuron trace** – one feed-forward neuron's activation for every token of the text. Press
+  **N** over a weight of `ffn_down`, `ffn_up` or `ffn_gate` to pick that weight's neuron.
+- **Rows and columns** – the selected tensor in small with the strength of every row and
+  column along its edges, optionally with both sorted by strength.
+- **Singular values** – the spectrum of the selected tensor and its effective rank.
+- **Embedding map** – every token as a point along the two main directions of the embedding
+  table; type a token to see where it lies and which tokens are most like it.
+
+In the Run panel, **arcs** join the selected token to the tokens it looked at. In the Display
+options, **Quantization steps** colours quantized tensors by the scale the quantizer chose for
+each group of weights.
+
+Command line: `--analysis lens|profile|trace|rows|singular|map`, `--find TEXT`,
+`--neuron BLOCK:N`, `--display steps`.

@@ -64,6 +64,8 @@ pub struct Runner {
     reveal: bool,
     /// Keep the panel open. Unpinned, it slides away when the pointer leaves it.
     pub pinned: bool,
+    /// Draw arcs from the selected token to the tokens it looked at.
+    pub arcs: bool,
     /// Whether the panel is out at the moment.
     shown: bool,
     /// Where the panel, or the strip that stands for it, was drawn.
@@ -98,6 +100,7 @@ impl Default for Runner {
             want_video: false,
             reveal: false,
             pinned: true,
+            arcs: true,
             shown: false,
             rect: egui::Rect::NOTHING,
             away: None,
@@ -141,12 +144,63 @@ fn pin_button(ui: &mut egui::Ui, pinned: bool) -> egui::Response {
 }
 
 /// Token text with its whitespace made visible.
-fn visible(text: &str) -> String {
+/// Arcs from the chip of the selected token to the chips of the tokens it looked at most.
+fn attention_arcs(painter: &egui::Painter, from: egui::Rect, chips: &[egui::Rect], looked: &[f32]) {
+    const MOST: usize = 10;
+    let mut to: Vec<(usize, f32)> = looked
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, w)| w >= 0.02 && chips.get(i).is_some_and(|c| *c != from))
+        .collect();
+    to.sort_by(|a, b| b.1.total_cmp(&a.1));
+    to.truncate(MOST);
+    // Faintest first, so that the strongest lies on top.
+    for &(i, w) in to.iter().rev() {
+        let chip = chips[i];
+        let t = w.clamp(0.0, 1.0).sqrt();
+        let stroke =
+            Stroke::new(1.0 + 3.0 * t, Color32::from_rgba_unmultiplied(120, 200, 255, (90.0 + 165.0 * t) as u8));
+        let same_line = (chip.center().y - from.center().y).abs() < 1.0;
+        let (a, b) = if same_line {
+            (from.center_top(), chip.center_top())
+        } else if chip.center().y < from.center().y {
+            (from.center_top(), chip.center_bottom())
+        } else {
+            (from.center_bottom(), chip.center_top())
+        };
+        // On one line the arc rises over the tokens between; across lines it leans sideways.
+        let rise = if same_line { ((a.x - b.x).abs() * 0.25).clamp(6.0, 16.0) } else { 0.0 };
+        let lean = if same_line { 0.0 } else { (a.x - b.x) * 0.25 };
+        let (c1, c2) = (a + vec2(-lean, -rise), b + vec2(lean, -rise));
+        painter.add(egui::epaint::CubicBezierShape::from_points_stroke(
+            [a, c1, c2, b],
+            false,
+            Color32::TRANSPARENT,
+            stroke,
+        ));
+        painter.circle_filled(b, 1.5 + 1.5 * t, stroke.color);
+    }
+}
+
+pub(super) fn visible(text: &str) -> String {
     if text.is_empty() { "∅".into() } else { text.replace(' ', "·").replace('\n', "\\n").replace('\t', "\\t") }
 }
 
 impl Runner {
     /// Forgets everything about the model that was open.
+    /// The tokens of the run so far with what the model did with each, and whether it has
+    /// finished.
+    pub fn snapshot(&self) -> Option<(Vec<Arc<Step>>, Vec<String>, bool)> {
+        let s = self.job.as_ref()?.shared.lock().unwrap();
+        let done = matches!(s.state, State::Done | State::Failed(_));
+        (!s.steps.is_empty()).then(|| (s.steps.clone(), s.texts.clone(), done))
+    }
+
+    pub fn engine(&self) -> Option<Arc<Engine>> {
+        self.engine.lock().unwrap().clone()
+    }
+
     pub fn reset(&mut self) {
         self.stop();
         self.job = None;
@@ -580,6 +634,8 @@ impl Runner {
             let att = &step.attention;
             ui.horizontal(|ui| {
                 ui.weak("Attention from the selected token:");
+                ui.checkbox(&mut self.arcs, "arcs")
+                    .on_hover_text("Draw an arc from the selected token to each token it looked at, thicker for more.");
                 let name = |v: Option<usize>| v.map_or("all".to_string(), |v| v.to_string());
                 egui::ComboBox::from_id_salt("att-layer")
                     .width(56.0)
@@ -608,6 +664,7 @@ impl Runner {
         }
 
         let mut clicked = None;
+        let mut chips: Vec<egui::Rect> = Vec::with_capacity(texts.len());
         ui.horizontal_top(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if let Some(step) = &step {
@@ -639,12 +696,18 @@ impl Runner {
                                         .on_hover_text(format!("{:.1} % of the selected token's attention", w * 100.0)),
                                     None => chip,
                                 };
+                                chips.push(chip.rect);
                                 if chip.clicked() {
                                     clicked = Some(i);
                                 }
                                 if (self.follow || self.reveal) && selected {
                                     chip.scroll_to_me(None);
                                 }
+                            }
+                            if self.arcs
+                                && let Some(from) = self.selected.and_then(|i| chips.get(i).copied())
+                            {
+                                attention_arcs(ui.painter(), from, &chips, &looked);
                             }
                         });
                     });
