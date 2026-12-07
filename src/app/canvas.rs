@@ -8,7 +8,9 @@ use llm_microscope::camera::Camera;
 use llm_microscope::decode::{DecodeKind, decode_range};
 use llm_microscope::layout::{Arrangement, Rect64};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
-use llm_microscope::pyramid::{ALL, Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode};
+use llm_microscope::pyramid::{
+    ALL, Geom, ROUND, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode,
+};
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -282,7 +284,8 @@ pub(super) fn views_for(display: Display, rgb: bool, tensor: u32, doc: &Doc) -> 
             Display::Diff if doc.store.reference().is_some() => ViewMode::Diff,
             _ => ViewMode::Scalar,
         };
-        return if rgb && mode.rgb(0) != mode && mode != ViewMode::Steps {
+        // Triples of neighbours mean nothing along a spiral.
+        return if rgb && tensor == ALL && mode.rgb(0) != mode && mode != ViewMode::Steps {
             ([v(mode.rgb(0)), v(mode.rgb(1)), v(mode.rgb(2))], 3)
         } else {
             ([v(mode); 3], 1)
@@ -364,7 +367,26 @@ impl Canvas {
 
     /// What lies at a point of the layout.
     pub(super) fn hover_at(&self, doc: &Doc, mapping: &Mapping, wx: f64, wy: f64) -> Option<Hover> {
-        let (t, row, col) = doc.layout.hit(wx, wy)?;
+        let (mut t, row, col) = doc.layout.hit(wx, wy)?;
+        // On the spiral the position stands for a weight of one of the tensors.
+        let wound = if t >= ROUND && t != ALL {
+            let Some((tensor, index)) = doc.store.wound_at(t, row, col) else {
+                return Some(Hover {
+                    tensor: t,
+                    row,
+                    col,
+                    index: None,
+                    value: None,
+                    code: None,
+                    other: None,
+                    input: None,
+                });
+            };
+            t = tensor;
+            Some(index)
+        } else {
+            None
+        };
         let Some(meta) = doc.model.tensors.get(t as usize) else {
             // All weights in order of value: the position is a rank.
             let (view, _) = views_for(mapping.display, false, t, doc);
@@ -375,6 +397,7 @@ impl Canvas {
         };
         // Wrapped to another width, the position is counted along the weights.
         let (row, col, index) = match doc.layout.wrap as u64 {
+            _ if let Some(i) = wound => (i / meta.cols.max(1), i % meta.cols.max(1), Some(i)),
             0 => (row, col, Some(row * meta.cols + col).filter(|&i| i < meta.count)),
             width => match Some(row * width + col).filter(|&i| i < meta.count) {
                 Some(i) => (i / meta.cols.max(1), i % meta.cols.max(1), Some(i)),
@@ -446,7 +469,7 @@ impl Canvas {
             self.hover = self.hover_at(doc, mapping, wx, wy);
         }
         if response.clicked() {
-            *selected = self.hover.as_ref().map(|h| h.tensor).filter(|&t| t != ALL);
+            *selected = self.hover.as_ref().map(|h| h.tensor).filter(|&t| t < ROUND);
         }
         if response.double_clicked() {
             match self.hover.as_ref() {

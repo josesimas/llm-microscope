@@ -2,7 +2,9 @@
 
 pub mod build;
 pub mod disk;
+pub mod round;
 pub mod sorted;
+pub mod spiral;
 pub mod stats;
 pub mod store;
 pub mod tile;
@@ -10,4 +12,4 @@ pub mod tile;
 pub use build::{Activations, Reference, Scale};
 pub use stats::{Aggregate, TensorStats};
 pub use store::{BuildState, TileStore};
-pub use tile::{ALL, Geom, STORED_LEVEL, TILE, Texel, Tile, TileData, TileKey, View, ViewMode};
+pub use tile::{ALL, Geom, ROUND, SPIRAL, STORED_LEVEL, TILE, Texel, Tile, TileData, TileKey, View, ViewMode};

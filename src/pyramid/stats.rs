@@ -261,7 +261,9 @@ pub fn sample_stats_with(mut reader: Reader, tensor: u32) -> Result<TensorStats>
             let len = s.min(geom.cols - px * s) as usize;
             for r in py * s..(py * s + s).min(geom.rows) {
                 let valid = reader.read_row(r, px * s, &mut buf[..len])?;
-                patch.add_slice(&buf[..valid]);
+                for part in valid.parts() {
+                    patch.add_slice(&buf[part]);
+                }
             }
             acc.add(&patch.texel());
         }

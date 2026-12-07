@@ -1,12 +1,15 @@
 //! Making tiles: directly from the weights, by reducing four child tiles, or by sampling.
 
+use super::round::{Piece, Round};
 use super::sorted::Sorted;
+use super::spiral::{self, Order};
 use super::tile::{Accum, Geom, Planes, STORED_LEVEL, TILE, Texel, Tile, TileData, View, ViewMode};
 use crate::decode::{DecodeKind, decode_range};
 use crate::source::{DType, Model, TensorMeta};
 use anyhow::{Context, Result};
 use rayon::prelude::*;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// A second model to compare with: [`ViewMode::Diff`] shows each weight minus the weight at
@@ -86,6 +89,199 @@ pub struct Reader<'a> {
     sorted: Option<Arc<Sorted>>,
     /// Give the quantization step around each weight instead of the weight.
     steps: bool,
+    /// Read all tensors, wound into a spiral, instead of one.
+    spiral: Option<Box<Spiral<'a>>>,
+}
+
+/// Opens the reader of one tensor for a [`Spiral`].
+pub type MakeReader<'a> = Box<dyn Fn(u32) -> Result<Reader<'a>> + Send + 'a>;
+
+/// Rows a [`Spiral`] reads ahead when it is asked for one row after the other. Up and down
+/// the sides of the spiral the weights of one column follow each other in the file, so that
+/// reading them a row at a time would decode a whole block for every single weight.
+const SPIRAL_AHEAD: u64 = 64;
+
+/// Which cells of a row that was read exist.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Valid {
+    /// From the first to past the last cell that exists.
+    pub cells: Range<usize>,
+    /// Cells within `cells` that do not exist: where the outermost ring of a round spiral
+    /// ends. Empty in every other row.
+    pub hole: Range<usize>,
+}
+
+impl Valid {
+    fn first(n: usize) -> Self {
+        Self { cells: 0..n, hole: 0..0 }
+    }
+
+    /// Whether all of `n` cells exist.
+    pub fn is_all(&self, n: usize) -> bool {
+        self.cells == (0..n) && self.hole.start >= self.hole.end
+    }
+
+    /// The cells that exist, as two stretches of which the second is mostly empty.
+    pub fn parts(&self) -> [Range<usize>; 2] {
+        if self.hole.start >= self.hole.end {
+            [self.cells.clone(), 0..0]
+        } else {
+            [self.cells.start..self.hole.start, self.hole.end..self.cells.end]
+        }
+    }
+
+    /// From a mark per cell.
+    fn of(seen: &[bool]) -> Self {
+        let Some(first) = seen.iter().position(|&s| s) else { return Self::default() };
+        let last = seen.iter().rposition(|&s| s).unwrap_or(first);
+        let hole = match seen[first..=last].iter().position(|&s| !s) {
+            Some(gap) => {
+                let start = first + gap;
+                start..start + seen[start..=last].iter().position(|&s| s).unwrap_or(0)
+            }
+            None => 0..0,
+        };
+        Self { cells: first..last + 1, hole }
+    }
+}
+
+/// The source of a reader of [`super::tile::SPIRAL`] or [`super::tile::ROUND`].
+struct Spiral<'a> {
+    order: Arc<Order>,
+    /// The round spiral, when the weights are not wound into a square one.
+    round: Option<Arc<Round>>,
+    /// Rings around the middle cell.
+    rings: i64,
+    make: MakeReader<'a>,
+    /// The reader of each tensor of `order`, once it has been asked for; `None` inside when it
+    /// could not be opened, and its weights read as zero.
+    readers: Vec<Option<Option<Box<Reader<'a>>>>>,
+    tmp: Vec<f32>,
+    seen: Vec<bool>,
+    pieces: Vec<Piece>,
+    cells: Vec<(u32, u32)>,
+    /// Rows `ahead_row ..` of the cells `ahead_col .. + ahead_len`, read ahead.
+    ahead: Vec<f32>,
+    /// For each row read ahead, the cells that exist.
+    ahead_valid: Vec<Valid>,
+    ahead_row: u64,
+    ahead_col: u64,
+    ahead_len: usize,
+    /// Row, first cell and length of the last request.
+    last: (u64, u64, usize),
+}
+
+impl<'a> Spiral<'a> {
+    /// Weights `start ..` in the order of the file.
+    fn read(&mut self, start: u64, out: &mut [f32]) {
+        let (mut at, mut done) = (start, 0usize);
+        while done < out.len() {
+            let Some(slot) = self.order.slot(at) else {
+                out[done..].fill(0.0);
+                return;
+            };
+            let within = at - self.order.starts[slot];
+            let len = ((self.order.starts[slot + 1] - at).min((out.len() - done) as u64)) as usize;
+            let part = &mut out[done..done + len];
+            let reader =
+                self.readers[slot].get_or_insert_with(|| (self.make)(self.order.tensors[slot]).ok().map(Box::new));
+            if !reader.as_mut().is_some_and(|r| r.read_flat(within, part).is_ok()) {
+                part.fill(0.0);
+            }
+            at += len as u64;
+            done += len;
+        }
+    }
+
+    /// Fills `rows` rows of `len` cells from row `row`, cell `col`, and notes for each row
+    /// which of its cells exist. Cells that do not are left as they are.
+    fn fill(&mut self, row: u64, rows: usize, col: u64, len: usize, out: &mut [f32], valid: &mut [Valid]) {
+        let total = self.order.total();
+        let (x0, y0) = (col as i64 - self.rings, row as i64 - self.rings);
+        let (x1, y1) = (x0 + len as i64, y0 + rows as i64);
+        let mut seen = std::mem::take(&mut self.seen);
+        seen.clear();
+        seen.resize(rows * len, false);
+        let mut tmp = std::mem::take(&mut self.tmp);
+        if let Some(round) = self.round.clone() {
+            let (mut pieces, mut cells) = (std::mem::take(&mut self.pieces), std::mem::take(&mut self.cells));
+            pieces.clear();
+            cells.clear();
+            round.pieces(x0, x1, y0, y1, &mut pieces, &mut cells);
+            let mut at = 0;
+            for piece in &pieces {
+                let here = &cells[at..at + piece.len];
+                at += piece.len;
+                if piece.first >= total {
+                    continue;
+                }
+                tmp.resize((piece.len as u64).min(total - piece.first) as usize, 0.0);
+                self.read(piece.first, &mut tmp);
+                for (&v, &(x, y)) in tmp.iter().zip(here) {
+                    let cell = y as usize * len + x as usize;
+                    out[cell] = v;
+                    seen[cell] = true;
+                }
+            }
+            (self.pieces, self.cells) = (pieces, cells);
+        } else {
+            let mut runs = Vec::new();
+            spiral::runs(x0, x1, y0, y1, |run| runs.push(run));
+            for run in runs {
+                if run.first >= total {
+                    continue;
+                }
+                tmp.resize(run.len.min(total - run.first) as usize, 0.0);
+                self.read(run.first, &mut tmp);
+                for (j, &v) in tmp.iter().enumerate() {
+                    let x = (run.x + j as i64 * run.dx - x0) as usize;
+                    let y = (run.y + j as i64 * run.dy - y0) as usize;
+                    out[y * len + x] = v;
+                    seen[y * len + x] = true;
+                }
+            }
+        }
+        for (valid, seen) in valid.iter_mut().zip(seen.chunks(len)) {
+            *valid = Valid::of(seen);
+        }
+        self.tmp = tmp;
+        self.seen = seen;
+    }
+
+    /// Reads cells `col .. col + out.len()` of row `row`, and returns which of them exist.
+    fn row(&mut self, row: u64, col: u64, out: &mut [f32]) -> Valid {
+        let len = out.len();
+        let side = 2 * self.rings as u64 + 1;
+        if row >= side || len == 0 {
+            return Valid::default();
+        }
+        let ahead_rows = self.ahead_valid.len() as u64;
+        let held = (self.ahead_col, self.ahead_len) == (col, len)
+            && row >= self.ahead_row
+            && row < self.ahead_row + ahead_rows;
+        if !held {
+            // The second of two rows in a row: more are likely to follow.
+            let following = self.last == (row.wrapping_sub(1), col, len);
+            self.last = (row, col, len);
+            if !following {
+                let mut valid = [Valid::default()];
+                self.fill(row, 1, col, len, out, &mut valid);
+                let [valid] = valid;
+                return valid;
+            }
+            let rows = SPIRAL_AHEAD.min(side - row) as usize;
+            let (mut ahead, mut valid) = (std::mem::take(&mut self.ahead), std::mem::take(&mut self.ahead_valid));
+            ahead.resize(rows * len, 0.0);
+            valid.resize(rows, Valid::default());
+            self.fill(row, rows, col, len, &mut ahead, &mut valid);
+            (self.ahead, self.ahead_valid) = (ahead, valid);
+            (self.ahead_row, self.ahead_col, self.ahead_len) = (row, col, len);
+        }
+        self.last = (row, col, len);
+        let i = (row - self.ahead_row) as usize;
+        out.copy_from_slice(&self.ahead[i * len..(i + 1) * len]);
+        self.ahead_valid[i].clone()
+    }
 }
 
 /// Weights that share one quantization scale in every block-quantized type, at least.
@@ -116,11 +312,12 @@ impl<'a> Reader<'a> {
             wide: Vec::new(),
             sorted: None,
             steps: view.mode == ViewMode::Steps,
+            spiral: None,
         })
     }
 
     /// A reader of all weights in order of value, for a view of [`super::tile::ALL`].
-    pub fn sorted(sorted: Arc<Sorted>, view: View) -> Reader<'static> {
+    pub fn sorted(sorted: Arc<Sorted>, view: View) -> Reader<'a> {
         Reader {
             bytes: &[],
             dtype: DType::F32,
@@ -131,6 +328,42 @@ impl<'a> Reader<'a> {
             wide: Vec::new(),
             sorted: Some(sorted),
             steps: false,
+            spiral: None,
+        }
+    }
+
+    /// A reader of the tensors of `order` wound into a spiral, for a view of
+    /// [`super::tile::SPIRAL`] or, with `round`, of [`super::tile::ROUND`]. `make` opens the
+    /// reader of one tensor; the weights of a tensor it cannot open read as zero.
+    pub fn spiral(order: Arc<Order>, round: Option<Arc<Round>>, view: View, make: MakeReader<'a>) -> Reader<'a> {
+        let spiral = Spiral {
+            rings: round.as_ref().map_or(order.rings() as i64, |r| r.rings),
+            round,
+            seen: Vec::new(),
+            pieces: Vec::new(),
+            cells: Vec::new(),
+            readers: (0..order.tensors.len()).map(|_| None).collect(),
+            make,
+            tmp: Vec::new(),
+            ahead: Vec::new(),
+            ahead_valid: Vec::new(),
+            ahead_row: 0,
+            ahead_col: 0,
+            ahead_len: 0,
+            last: (u64::MAX, 0, 0),
+            order,
+        };
+        Reader {
+            bytes: &[],
+            dtype: DType::F32,
+            minus: None,
+            scale: None,
+            geom: Geom::square(2 * spiral.rings as u64 + 1, spiral.order.total(), view.mode),
+            tmp: Vec::new(),
+            wide: Vec::new(),
+            sorted: None,
+            steps: false,
+            spiral: Some(Box::new(spiral)),
         }
     }
 
@@ -146,8 +379,13 @@ impl<'a> Reader<'a> {
         Ok(reader)
     }
 
-    /// Reads weights `start..` in flattened tensor order, ignoring the view's stride.
+    /// Reads weights `start..` in flattened tensor order, ignoring the view's stride. Of a
+    /// spiral these are the weights in the order of the file.
     pub fn read_flat(&mut self, start: u64, out: &mut [f32]) -> Result<()> {
+        if let Some(spiral) = &mut self.spiral {
+            spiral.read(start, out);
+            return Ok(());
+        }
         if let Some(sorted) = &self.sorted {
             sorted.read(start, out);
             return Ok(());
@@ -220,13 +458,17 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Reads view cells `c0 .. c0 + out.len()` of row `r`. Returns how many of them exist;
-    /// cells past the end of a partly filled last row are left untouched.
-    pub fn read_row(&mut self, r: u64, c0: u64, out: &mut [f32]) -> Result<usize> {
+    /// Reads view cells `c0 .. c0 + out.len()` of row `r`. Returns which of them exist; the
+    /// others, past the end of a partly filled last row or outside a spiral, hold nothing of
+    /// meaning.
+    pub fn read_row(&mut self, r: u64, c0: u64, out: &mut [f32]) -> Result<Valid> {
+        if let Some(spiral) = &mut self.spiral {
+            return Ok(spiral.row(r, c0, out));
+        }
         let g = self.geom;
         let first = r * g.real_cols + c0 * g.stride;
         if first + g.chan >= g.count {
-            return Ok(0);
+            return Ok(Valid::default());
         }
         // Cell i is valid when first + i * stride + chan < count.
         let valid = ((g.count - first - g.chan).div_ceil(g.stride)).min(out.len() as u64) as usize;
@@ -244,7 +486,7 @@ impl<'a> Reader<'a> {
             self.wide = wide;
             read?;
         }
-        Ok(valid)
+        Ok(Valid::first(valid))
     }
 }
 
@@ -263,12 +505,12 @@ pub fn build_direct(reader: &mut Reader, level: u8, tx: u32, ty: u32) -> Result<
         for y in 0..hu {
             valid_per_row.push(reader.read_row(y0 + y as u64, x0, &mut values[y * wu..(y + 1) * wu])?);
         }
-        if valid_per_row.iter().all(|&v| v == wu) {
+        if valid_per_row.iter().all(|v| v.is_all(wu)) {
             return Ok(Some(Tile { w, h, level, preview: false, data: TileData::Values(values) }));
         }
         let mut planes = Planes::with_len(wu * hu);
         for y in 0..hu {
-            for x in 0..valid_per_row[y] {
+            for x in valid_per_row[y].parts().into_iter().flatten() {
                 planes.set(y * wu + x, Texel::from_value(values[y * wu + x]));
             }
         }
@@ -285,12 +527,14 @@ pub fn build_direct(reader: &mut Reader, level: u8, tx: u32, ty: u32) -> Result<
         let r0 = y0 + y as u64 * s;
         for r in r0..(r0 + s).min(g.rows) {
             let valid = reader.read_row(r, x0, &mut buf)?;
-            for (j, acc) in accs.iter_mut().enumerate() {
-                let lo = j * su;
-                if lo >= valid {
-                    break;
+            for part in valid.parts() {
+                if part.start >= part.end {
+                    continue;
                 }
-                acc.add_slice(&buf[lo..(lo + su).min(valid)]);
+                for (j, acc) in accs.iter_mut().enumerate().take((part.end - 1) / su + 1).skip(part.start / su) {
+                    let (lo, hi) = ((j * su).max(part.start), (j * su + su).min(part.end));
+                    acc.add_slice(&buf[lo..hi]);
+                }
             }
         }
         for (x, acc) in accs.iter().enumerate() {
@@ -349,7 +593,9 @@ pub fn build_preview(reader: &mut Reader, level: u8, tx: u32, ty: u32) -> Result
             let c = left + (span - len) / 2;
             let valid = reader.read_row(r, c, &mut buf[..len as usize])?;
             let mut acc = Accum::default();
-            acc.add_slice(&buf[..valid]);
+            for part in valid.parts() {
+                acc.add_slice(&buf[part]);
+            }
             planes.set((y * w as u64 + x) as usize, acc.texel());
         }
     }

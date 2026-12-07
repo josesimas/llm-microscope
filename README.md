@@ -93,7 +93,7 @@ almost white.
 
 *Arrangement* in the *Display* panel (or *View → Arrangement*) chooses where the weights are
 placed. Colours, zoom levels, the 3D view, comparing and running a prompt work the same in all
-three.
+five.
 
 - **Logical** is the default described above: every tensor in its own shape, grouped by block.
 - **Physical** is one rectangle of all weights in the order they have in the file, blocks
@@ -108,8 +108,19 @@ three.
   exact to within 0.05 %: the weights are counted into about a million narrow ranges of values
   instead of being kept in memory. *Zoomed out: Mean* shows the ramp best; with RMS both ends
   of the rectangle are strong and the middle, around zero, is weak.
+- **Square spiral** is one square of all weights in the order they have in the file, wound into a
+  spiral: the first weight is in the middle, the next one to its right, and the others go
+  round anticlockwise, ring after ring, so each tensor is a square band and the last one in
+  the file is the outermost. Pointing at a weight names its tensor and gives its row and
+  column there, and a click selects that tensor. Tensor names and outlines are not drawn, RGB
+  triples are not available, and tensors of a type that cannot be read are left out. Where
+  *Show* has nothing for a tensor (no counterpart to compare with, or not used by the token)
+  its weights are drawn as zero.
+- **Round spiral** is the same on a disc: the first weight in the middle and the others round
+  it in rings one weight thick, anticlockwise from the right, so each tensor is a round band.
+  Everything said of the square spiral holds here too.
 
-From the command line: `--arrangement physical` or `--arrangement sorted`.
+From the command line: `--arrangement physical`, `sorted`, `square` or `round`.
 
 ## The 3D view
 

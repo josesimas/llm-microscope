@@ -87,6 +87,13 @@ pub struct View {
 /// Stands for every weight of the model, in order of value, where a tensor index is expected.
 pub const ALL: u32 = u32::MAX;
 
+/// Stands for every weight of the model, wound into a square spiral in the order of the file.
+pub const SPIRAL: u32 = u32::MAX - 1;
+
+/// Stands for every weight of the model, wound into a round spiral in the order of the file.
+/// The lowest of the numbers that stand for no single tensor.
+pub const ROUND: u32 = u32::MAX - 2;
+
 /// Geometry of a view at level 0.
 #[derive(Clone, Copy, Debug)]
 pub struct Geom {
@@ -153,6 +160,12 @@ impl Geom {
             count,
             kind: DecodeKind::Values,
         }
+    }
+
+    /// A square of `side × side` cells of which `count` hold a weight, belonging to no tensor.
+    pub fn square(side: u64, count: u64, mode: ViewMode) -> Self {
+        let kind = if mode == ViewMode::Codes { DecodeKind::Codes } else { DecodeKind::Values };
+        Self { rows: side, cols: side, stride: 1, chan: 0, real_cols: side, natural_cols: side, count, kind }
     }
 
     pub fn is_empty(&self) -> bool {

@@ -258,13 +258,18 @@ pub fn pyramid_path(model_dir: &Path, meta: &TensorMeta, view: View, minus: Opti
     model_dir.join(format!("{}.pyr", &h.finalize().to_hex()[..24]))
 }
 
-/// Cache file of the weights of the whole model in order of value. For [`ViewMode::Diff`],
+/// Cache file of the weights of the whole model in order of value, or wound into a spiral. For [`ViewMode::Diff`],
 /// `minus` is the cache directory of the other model.
 pub fn sorted_path(model_dir: &Path, view: View, minus: Option<&Path>) -> PathBuf {
     let mut h = blake3::Hasher::new();
     h.update(&CACHE_VERSION.to_le_bytes());
     h.update(&[super::tile::STORED_LEVEL]);
-    h.update(format!("sorted {:?} {}", view.mode, view.wrap).as_bytes());
+    let what = match view.tensor {
+        super::tile::SPIRAL => "spiral",
+        super::tile::ROUND => "round",
+        _ => "sorted",
+    };
+    h.update(format!("{what} {:?} {}", view.mode, view.wrap).as_bytes());
     if let Some(dir) = minus {
         h.update(dir.to_string_lossy().as_bytes());
     }

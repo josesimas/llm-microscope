@@ -10,7 +10,7 @@ mod video;
 use canvas::{Canvas, ViewSettings};
 use llm_microscope::layout::{self, Arrangement, Layout};
 use llm_microscope::mapping::{self, Colormap, Display, Mapping};
-use llm_microscope::pyramid::{ALL, Aggregate, Geom, TensorStats, TileStore, View, ViewMode};
+use llm_microscope::pyramid::{Aggregate, Geom, ROUND, SPIRAL, TensorStats, TileStore, View, ViewMode};
 use llm_microscope::source::Model;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -81,10 +81,10 @@ impl Doc {
         self.pooled.lock().unwrap().clear();
     }
 
-    /// The view of a tensor (or of [`ALL`]) in the current arrangement.
+    /// The view of a tensor (or of all weights together) in the current arrangement.
     pub fn view(&self, tensor: u32, mode: ViewMode) -> View {
         let wrap = match self.layout.all {
-            Some((_, width)) if tensor == ALL => width,
+            Some((_, width)) if tensor >= ROUND => width,
             _ => self.layout.wrap,
         };
         View { tensor, mode, wrap }
@@ -102,6 +102,8 @@ impl Doc {
     pub fn title(&self, tensor: u32) -> String {
         match self.model.tensors.get(tensor as usize) {
             Some(meta) => format!("{}  ·  {}  ·  {}", meta.name, meta.shape_string(), meta.dtype.name()),
+            None if tensor == SPIRAL => "All weights, in a square spiral from the first in the file".to_string(),
+            None if tensor == ROUND => "All weights, in a round spiral from the first in the file".to_string(),
             None => "All weights, sorted by value".to_string(),
         }
     }
@@ -130,6 +132,20 @@ impl Doc {
                 "Every weight of the model in one rectangle, from the smallest at the top left to the largest at \
                  the bottom right. It shows how the values are spread over the whole model; which tensor a weight \
                  belongs to is not kept."
+                    .to_string(),
+            ),
+            Arrangement::Spiral => (
+                "All weights, in a square spiral".to_string(),
+                "Every weight of the model in the order of the file, wound into a square spiral: the first weight \
+                 is in the middle, and the others go round it ring after ring, anticlockwise, so the last tensor of \
+                 the file is the outermost band. Point at a weight to see which tensor it belongs to."
+                    .to_string(),
+            ),
+            Arrangement::RoundSpiral => (
+                "All weights, in a round spiral".to_string(),
+                "Every weight of the model in the order of the file, wound into a disc: the first weight is in the \
+                 middle, and the others go round it in rings one weight thick, anticlockwise from the right, so the \
+                 last tensor of the file is the outermost ring. Point at a weight to see which tensor it belongs to."
                     .to_string(),
             ),
         })
@@ -364,6 +380,8 @@ impl App {
             app.settings.view.arrangement = match a.as_str() {
                 "physical" => Arrangement::Physical,
                 "sorted" => Arrangement::Sorted,
+                "spiral" | "square" => Arrangement::Spiral,
+                "round" => Arrangement::RoundSpiral,
                 _ => Arrangement::Logical,
             };
         }

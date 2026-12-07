@@ -641,6 +641,8 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "Every tensor in its own shape, grouped by block.",
                 "One rectangle of all weights in the order they have in the file. Every tensor is as wide as the                  rectangle and starts on a new row.",
                 "One rectangle of all weights in order of value, smallest first. The weights are no longer told                  apart by tensor.",
+                "One square of all weights in the order they have in the file, wound into a square spiral: the first weight is in the middle and the others go round it, ring after ring.",
+                "One disc of all weights in the order they have in the file, wound into a round spiral: the first weight is in the middle and the others go round it in rings one weight thick.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
                 ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);

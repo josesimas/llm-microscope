@@ -1,7 +1,8 @@
 //! Placing every tensor on one canvas. World units are weights: a tensor of `rows × cols`
 //! occupies a rectangle `cols` wide and `rows` tall.
 
-use crate::pyramid::ALL;
+use crate::pyramid::spiral::Order;
+use crate::pyramid::{ALL, ROUND, SPIRAL};
 use crate::source::Model;
 use serde::{Deserialize, Serialize};
 
@@ -62,7 +63,8 @@ pub struct Layout {
     /// The width every tensor's weights are wrapped to; 0 when tensors keep their shape.
     pub wrap: u32,
     /// The rectangle of all weights in order of value and the width of its rows, when that is
-    /// what is laid out. It is drawn as the tensor [`ALL`].
+    /// what is laid out, or the square of all weights wound into a spiral and its side. It is
+    /// drawn as the tensor [`ALL`], [`SPIRAL`] or [`ROUND`].
     pub all: Option<(Band, u32)>,
 }
 
@@ -76,15 +78,27 @@ pub enum Arrangement {
     Physical,
     /// One rectangle of all weights in order of value.
     Sorted,
+    /// One square of all weights in the order of the file, wound outwards from the middle.
+    Spiral,
+    /// One disc of all weights in the order of the file, wound outwards from the middle.
+    RoundSpiral,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 3] = [Arrangement::Logical, Arrangement::Physical, Arrangement::Sorted];
+    pub const ALL: [Arrangement; 5] = [
+        Arrangement::Logical,
+        Arrangement::Physical,
+        Arrangement::Sorted,
+        Arrangement::Spiral,
+        Arrangement::RoundSpiral,
+    ];
     pub fn label(self) -> &'static str {
         match self {
             Arrangement::Logical => "Logical",
             Arrangement::Physical => "Physical",
             Arrangement::Sorted => "Sorted by value",
+            Arrangement::Spiral => "Square spiral",
+            Arrangement::RoundSpiral => "Round spiral",
         }
     }
 }
@@ -93,7 +107,7 @@ impl Layout {
     /// The rectangle of a tensor, or of [`ALL`].
     pub fn rect(&self, tensor: u32) -> Option<Rect64> {
         match &self.all {
-            Some((band, _)) if tensor == ALL => Some(band.rect),
+            Some((band, _)) if tensor >= ROUND => Some(band.rect),
             _ => self.rects.get(tensor as usize).copied().flatten(),
         }
     }
@@ -101,7 +115,7 @@ impl Layout {
     /// The bands of a tensor, or of [`ALL`].
     pub fn bands_of(&self, tensor: u32) -> &[Band] {
         match &self.all {
-            Some((band, _)) if tensor == ALL => std::slice::from_ref(band),
+            Some((band, _)) if tensor >= ROUND => std::slice::from_ref(band),
             _ => self.bands.get(tensor as usize).map_or(&[], Vec::as_slice),
         }
     }
@@ -353,6 +367,26 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 all: Some((Band { rect, row0: 0, rows }, width as u32)),
             }
         }
+        Arrangement::Spiral | Arrangement::RoundSpiral => {
+            let order = Order::new(model);
+            let round = arrangement == Arrangement::RoundSpiral;
+            let side = if round { 2 * crate::pyramid::round::rings_for(order.total()) + 1 } else { order.side() };
+            let side = side.min(u32::MAX as u64);
+            let (label, tensor) = if round {
+                ("all weights, in a round spiral", ROUND)
+            } else {
+                ("all weights, in a square spiral", SPIRAL)
+            };
+            let rect = Rect64 { x: 0.0, y: 0.0, w: side as f64, h: side as f64 };
+            Layout {
+                rects: vec![None; n],
+                bands: vec![Vec::new(); n],
+                groups: vec![Group { label: label.into(), tensors: vec![tensor], rect }],
+                bounds: rect,
+                wrap: 0,
+                all: Some((Band { rect, row0: 0, rows: side }, side as u32)),
+            }
+        }
     }
 }
 
@@ -383,6 +417,22 @@ mod tests {
         assert_eq!(s.tensor_at(1.0, 1.0), Some(ALL));
         assert_eq!(s.bands_of(ALL).len(), 1);
         assert!(s.rect(0).is_none() && s.bands_of(0).is_empty());
+
+        // 4000 weights need 32 rings; the middle of the square is the first weight of "a".
+        let s = arrange(&model, Arrangement::Spiral);
+        let order = Order::new(&model);
+        assert_eq!((order.tensors.clone(), order.total(), order.side()), (vec![1, 0], 4000, 65));
+        assert_eq!(s.hit(32.5, 32.5), Some((SPIRAL, 32, 32)));
+        assert_eq!((order.at(32, 32), order.at(32, 33), order.at(31, 33)), (Some((1, 0)), Some((1, 1)), Some((1, 2))));
+        // The outermost ring is only partly filled: it ends on its way up the right side.
+        assert_eq!(order.at(63, 64), Some((0, 2969)));
+        assert_eq!(order.at(0, 0), None);
+
+        // A disc of 4000 weights has 35 rings; it is drawn in a square of 71.
+        let s = arrange(&model, Arrangement::RoundSpiral);
+        assert_eq!(s.bounds.w, 71.0);
+        assert_eq!(s.hit(35.5, 35.5), Some((ROUND, 35, 35)));
+        assert!(s.rect(ROUND).is_some() && s.rect(0).is_none());
     }
 
     #[test]
