@@ -42,6 +42,8 @@ struct TileInfo {
     origin: vec2<f32>,
     // Size of one column on the ground.
     cell: vec2<f32>,
+    // x: how high the ground of the tile floats above the point the camera looks at.
+    lift: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<uniform> tile: TileInfo;
@@ -61,7 +63,7 @@ fn vs(
 ) -> Out {
     var p = vec3<f32>(
         tile.origin.x + (cell.x + corner.x) * tile.cell.x,
-        corner.y * height * globals.params.x,
+        tile.lift.x + corner.y * height * globals.params.x,
         tile.origin.y + (cell.y + corner.z) * tile.cell.y,
     );
     if globals.params.w > 0.5 {
@@ -211,17 +213,15 @@ impl Eye {
         mul(&proj, &view)
     }
 
-    /// The point of the ground under a screen position given as −1 … 1 across and up the
-    /// view, relative to the point looked at. `None` above the horizon.
-    fn ground(&self, x: f32, y: f32, aspect: f32) -> Option<(f32, f32)> {
+    /// The point of the level plane `height` above the point looked at that lies under a
+    /// screen position given as −1 … 1 across and up the view, and how far along the line of
+    /// sight it is. `None` when the plane is not in front of the camera there.
+    fn plane(&self, x: f32, y: f32, aspect: f32, height: f32) -> Option<(f32, f32, f32)> {
         let t = (FOV / 2.0).tan();
         let d: Vec<f32> =
             (0..3).map(|i| self.forward[i] + self.right[i] * x * t * aspect + self.up[i] * y * t).collect();
-        if d[1] >= -1e-6 {
-            return None;
-        }
-        let s = -self.position[1] / d[1];
-        Some((self.position[0] + d[0] * s, self.position[2] + d[2] * s))
+        let s = (height - self.position[1]) / d[1];
+        (s.is_finite() && s > 0.0).then(|| (self.position[0] + d[0] * s, self.position[2] + d[2] * s, s))
     }
 }
 
@@ -282,6 +282,8 @@ pub struct Scene {
     /// Turn around the vertical axis and height of the camera above the ground, in radians.
     yaw: f32,
     pitch: f32,
+    /// How high above the lowest tensor the camera looks, where the tensors are stacked.
+    height: f64,
     gpu: Option<Gpu>,
     columns: HashMap<Key, Columns>,
     frame: u64,
@@ -289,7 +291,7 @@ pub struct Scene {
 
 impl Default for Scene {
     fn default() -> Self {
-        Self { yaw: 0.5, pitch: 0.75, gpu: None, columns: HashMap::new(), frame: 0 }
+        Self { yaw: 0.5, pitch: 0.75, height: 0.0, gpu: None, columns: HashMap::new(), frame: 0 }
     }
 }
 
@@ -300,7 +302,7 @@ impl Gpu {
             label: Some("columns"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let tile_stride = device.limits().min_uniform_buffer_offset_alignment.max(16);
+        let tile_stride = device.limits().min_uniform_buffer_offset_alignment.max(32);
         let uniform = |dynamic: bool, size: u64| wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: dynamic,
@@ -318,7 +320,7 @@ impl Gpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX,
-                    ty: uniform(true, 16),
+                    ty: uniform(true, 32),
                     count: None,
                 },
             ],
@@ -345,7 +347,7 @@ impl Gpu {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &tiles,
                         offset: 0,
-                        size: std::num::NonZeroU64::new(16),
+                        size: std::num::NonZeroU64::new(32),
                     }),
                 },
             ],
@@ -568,7 +570,34 @@ impl Scene {
         if vw < 2.0 || vh < 2.0 {
             return;
         }
+        // Stacked tensors float at their own heights; everywhere else all lie on the ground.
+        let stacked = doc.layout.stacked();
+        let spacing = if stacked { settings.spacing.max(0.01) as f64 } else { 1.0 };
+        let tower = doc.layout.top() * spacing;
+        canvas.tall = tower;
+        if !stacked {
+            self.height = 0.0;
+        } else if let Some(t) = canvas.fit_tensor {
+            self.height = doc.layout.lift_of(t) * spacing;
+        } else if canvas.fit_all {
+            // The whole stack, seen from the side and a little from above.
+            canvas.fit_all = false;
+            (self.yaw, self.pitch) = (0.6, 0.3);
+            let b = doc.layout.bounds;
+            let seen = tower * (self.pitch.cos() as f64) + b.w.max(b.h) * (self.pitch.sin() as f64);
+            canvas.camera.cx = b.x + b.w / 2.0;
+            canvas.camera.cy = b.y + b.h / 2.0;
+            canvas.camera.zoom =
+                (vh * 0.7 / seen.max(1.0)).min(vw * 0.8 / b.w.max(b.h).max(1.0)).min(llm_microscope::camera::MAX_ZOOM);
+            self.height = tower / 2.0;
+        }
+        let one = stacked && canvas.fit_tensor.is_some();
         canvas.apply_fit(doc, vw, vh);
+        if one {
+            // Further back than on the ground, to see the tensor among its neighbours.
+            canvas.camera.zoom *= 0.45;
+        }
+        let height = self.height;
 
         // ---- input -------------------------------------------------------------------------
         let (shift, scroll, pinch) = ui.input(|i| (i.modifiers.shift, i.smooth_scroll_delta(), i.zoom_delta()));
@@ -580,9 +609,17 @@ impl Scene {
             // Along the ground: sideways as on screen, and towards or away from the camera.
             let (sin, cos) = (self.yaw.sin() as f64, self.yaw.cos() as f64);
             let (dx, dy) = (d.x as f64 / canvas.camera.zoom, d.y as f64 / canvas.camera.zoom);
-            let depth = dy / (self.pitch.sin() as f64).max(0.35);
-            canvas.camera.cx -= cos * dx + sin * depth;
-            canvas.camera.cy -= -sin * dx + cos * depth;
+            if stacked {
+                // Sideways as on screen, and up and down the stack.
+                canvas.camera.cx -= cos * dx;
+                canvas.camera.cy -= -sin * dx;
+                let reach = tower * 0.1 + doc.layout.lift_step;
+                self.height = (self.height + dy / (self.pitch.cos() as f64).max(0.35)).clamp(-reach, tower + reach);
+            } else {
+                let depth = dy / (self.pitch.sin() as f64).max(0.35);
+                canvas.camera.cx -= cos * dx + sin * depth;
+                canvas.camera.cy -= -sin * dx + cos * depth;
+            }
         } else if response.dragged_by(egui::PointerButton::Primary) {
             self.yaw -= d.x * 0.007;
             self.pitch = (self.pitch + d.y * 0.007).clamp(0.08, 1.55);
@@ -606,9 +643,23 @@ impl Scene {
         if let Some(p) = response.hover_pos() {
             let x = (p.x - rect.center().x) / (rect.width() / 2.0);
             let y = (rect.center().y - p.y) / (rect.height() / 2.0);
-            if let Some((gx, gz)) = eye.ground(x, y, aspect) {
-                canvas.hover =
-                    canvas.hover_at(doc, mapping, canvas.camera.cx + gx as f64, canvas.camera.cy + gz as f64);
+            let (cx, cy) = (canvas.camera.cx, canvas.camera.cy);
+            if stacked {
+                // The nearest tensor that the line of sight goes through.
+                let mut nearest: Option<(f32, u32, f64, f64)> = None;
+                for (t, r) in doc.layout.rects.iter().enumerate().filter_map(|(t, r)| Some((t as u32, (*r)?))) {
+                    let up = (doc.layout.lift_of(t) * spacing - height) as f32;
+                    let Some((gx, gz, far)) = eye.plane(x, y, aspect, up) else { continue };
+                    let (wx, wz) = (cx + gx as f64, cy + gz as f64);
+                    if r.contains(wx, wz) && nearest.is_none_or(|n| far < n.0) {
+                        nearest = Some((far, t, wx, wz));
+                    }
+                }
+                canvas.hover = nearest
+                    .and_then(|(_, t, wx, wz)| doc.layout.hit_in(t, wx, wz))
+                    .and_then(|(t, row, col)| canvas.hover_of(doc, mapping, t, row, col));
+            } else if let Some((gx, gz, _)) = eye.plane(x, y, aspect, 0.0) {
+                canvas.hover = canvas.hover_at(doc, mapping, cx + gx as f64, cy + gz as f64);
             }
         }
         if response.clicked() {
@@ -641,7 +692,9 @@ impl Scene {
         let mut budget = BUILDS_PER_FRAME;
         let mut info = FrameInfo::default();
         // Per tile drawn: where it is and which columns.
-        let mut draws: Vec<([f32; 4], Key)> = Vec::new();
+        let mut draws: Vec<([f32; 8], Key)> = Vec::new();
+        // Tensors of the stack further than this above or below the point looked at are left out.
+        let storeys = flat.h * REACH * 1.5 / (self.pitch.cos() as f64).max(0.3);
         let mut named: Vec<u32> = Vec::new();
         let mut sorting = false;
 
@@ -652,6 +705,10 @@ impl Scene {
             for &tensor in &group.tensors {
                 let Some(wr) = doc.layout.rect(tensor) else { continue };
                 if !wr.intersects(&reach) {
+                    continue;
+                }
+                let up = doc.layout.lift_of(tensor) * spacing - height;
+                if up.abs() > storeys {
                     continue;
                 }
                 let meta = doc.model.tensors.get(tensor as usize);
@@ -779,7 +836,17 @@ impl Scene {
                                     info.preview_tiles += c.preview as usize;
                                     let ox = wr.x + tx as f64 * tile_w - canvas.camera.cx;
                                     let oz = origin_y + ty as f64 * tile_h - canvas.camera.cy;
-                                    draws.push(([ox as f32, oz as f32, texel_w as f32, texel_h as f32], key));
+                                    let place = [
+                                        ox as f32,
+                                        oz as f32,
+                                        texel_w as f32,
+                                        texel_h as f32,
+                                        up as f32,
+                                        0.0,
+                                        0.0,
+                                        0.0,
+                                    ];
+                                    draws.push((place, key));
                                 }
                             }
                         }
@@ -800,7 +867,12 @@ impl Scene {
 
         // ---- drawing -----------------------------------------------------------------------
         // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
-        let column = (vh / zoom) as f32 * 0.09 * settings.column_height;
+        // Between stacked tensors it is a fixed part of the space from one to the next instead.
+        let column = if stacked {
+            (doc.layout.lift_step * spacing * 0.4) as f32 * settings.column_height
+        } else {
+            (vh / zoom) as f32 * 0.09 * settings.column_height
+        };
         let reach_far = distance * (1.0 + REACH as f32 * 3.0);
         let globals = Globals {
             view_proj: eye.view_proj(aspect, distance * 0.02, reach_far),
@@ -810,7 +882,7 @@ impl Scene {
         let stride = gpu.tile_stride as usize;
         let mut tile_data = vec![0u8; draws.len() * stride];
         for (i, (place, _)) in draws.iter().enumerate() {
-            tile_data[i * stride..i * stride + 16].copy_from_slice(bytemuck::bytes_of(place));
+            tile_data[i * stride..i * stride + 32].copy_from_slice(bytemuck::bytes_of(place));
         }
         if !tile_data.is_empty() {
             state.queue.write_buffer(&gpu.tiles, 0, &tile_data);
@@ -866,7 +938,11 @@ impl Scene {
         painter.text(
             rect.left_bottom() + vec2(8.0, -6.0),
             egui::Align2::LEFT_BOTTOM,
-            "Drag to turn  ·  right-drag or Shift-drag to move  ·  scroll to zoom",
+            if stacked {
+                "Drag to turn  ·  right-drag or Shift-drag to move up, down and sideways  ·  scroll to zoom"
+            } else {
+                "Drag to turn  ·  right-drag or Shift-drag to move  ·  scroll to zoom"
+            },
             FontId::proportional(11.0),
             settings.background.text(),
         );
@@ -887,8 +963,8 @@ impl Scene {
         }
         // Where a point of the layout, lifted to the top of the tallest column, is on screen,
         // and how many pixels one weight is wide there.
-        let place = |x: f64, y: f64| -> Option<(egui::Pos2, f32)> {
-            let p = [(x - canvas.camera.cx) as f32, column.max(0.0), (y - canvas.camera.cy) as f32, 1.0];
+        let place = |x: f64, y: f64, up: f64| -> Option<(egui::Pos2, f32)> {
+            let p = [(x - canvas.camera.cx) as f32, up as f32 + column.max(0.0), (y - canvas.camera.cy) as f32, 1.0];
             let m = &globals.view_proj;
             let clip: Vec<f32> = (0..4).map(|r| (0..4).map(|c| m[c * 4 + r] * p[c]).sum()).collect();
             if clip[3] <= distance * 0.02 {
@@ -902,12 +978,29 @@ impl Scene {
         };
         // Nearest first, so that when names would overlap the one in front is kept.
         let mut labels: Vec<(f32, egui::Pos2, String, bool, Explained)> = Vec::new();
+        // A name sits in the middle of its tensor, or, in a stack, where the others do not
+        // hide it: on the edge that faces the camera.
+        let (sin, cos) = (self.yaw.sin() as f64, self.yaw.cos() as f64);
+        let anchor = |r: &llm_microscope::layout::Rect64| {
+            let centre = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+            if !stacked {
+                return centre;
+            }
+            let t = (r.w / 2.0 / sin.abs().max(1e-6)).min(r.h / 2.0 / cos.abs().max(1e-6));
+            (centre.0 + sin * t, centre.1 + cos * t)
+        };
         for &tensor in &named {
             let Some(wr) = doc.layout.rect(tensor) else { continue };
-            let Some((at, scale)) = place(wr.x + wr.w / 2.0, wr.y + wr.h / 2.0) else { continue };
+            let (x, y) = anchor(&wr);
+            let Some((at, scale)) = place(x, y, doc.layout.lift_of(tensor) * spacing - height) else { continue };
             let what = Explained::Tensor(tensor);
             let explained = canvas.explained == Some(what);
-            if (wr.w as f32 * scale > 170.0 && wr.h as f32 * scale > 40.0) || explained {
+            let room = if stacked {
+                wr.w.max(wr.h) as f32 * scale > 170.0
+            } else {
+                wr.w as f32 * scale > 170.0 && wr.h as f32 * scale > 40.0
+            };
+            if room || explained {
                 let rank = if explained { f32::INFINITY } else { scale };
                 labels.push((rank, at, doc.title(tensor), *selected == Some(tensor), what));
             }
@@ -917,7 +1010,13 @@ impl Scene {
                 continue;
             }
             let r = &group.rect;
-            let Some((at, scale)) = place(r.x + r.w / 2.0, r.y + r.h / 2.0) else { continue };
+            let (x, y) = anchor(r);
+            let lowest = group.tensors.iter().map(|&t| doc.layout.lift_of(t)).fold(f64::INFINITY, f64::min);
+            let up = if stacked && lowest.is_finite() { lowest * spacing - height } else { 0.0 };
+            if up.abs() > storeys {
+                continue;
+            }
+            let Some((at, scale)) = place(x, y, up) else { continue };
             // Only while the tensors inside are too small to carry their own names, or while
             // its explanation is open. An open one is placed first, so that it is not dropped.
             let width = r.w as f32 * scale;

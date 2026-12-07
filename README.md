@@ -121,9 +121,17 @@ of them.
   Everything said of the square spiral holds here too.
 - **Square spiral, inverse** and **Round spiral, inverse** wind the file up from its end
   backwards: the last weight is in the middle and the first one outermost.
+- **Stacked (3D)** stands the logical arrangement up, the way a network is usually drawn: every
+  tensor keeps its shape and floats above the one before it, centred on one axis, with the
+  embedding at the bottom, the blocks above it in order (the tensors of a block in the order
+  of the file, blocks a little further apart) and the last normalization and the output head
+  on top. It is only drawn in the 3D view. *Spacing* sets how far apart the tensors are:
+  close together the stack looks like the usual picture, further apart you can look between
+  them. Right-drag or Shift-drag moves up and down the stack, and double-clicking the
+  background shows all of it again.
 
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
-`square-inverse` or `round-inverse`.
+`square-inverse`, `round-inverse` or `stacked`.
 
 ## Printing
 

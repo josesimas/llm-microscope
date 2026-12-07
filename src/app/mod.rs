@@ -155,6 +155,7 @@ impl Doc {
                  last tensor of the file is the outermost ring. Point at a weight to see which tensor it belongs to."
                     .to_string(),
             ),
+            Arrangement::Stacked => return Some(llm_microscope::explain::explain(&self.model, group)),
             Arrangement::SpiralBack | Arrangement::RoundSpiralBack => (
                 "All weights, in a spiral from the end".to_string(),
                 "Every weight of the model wound into a spiral from the end of the file backwards: the last weight \
@@ -420,6 +421,7 @@ impl App {
                 "round" => Arrangement::RoundSpiral,
                 "square-inverse" => Arrangement::SpiralBack,
                 "round-inverse" => Arrangement::RoundSpiralBack,
+                "stacked" => Arrangement::Stacked,
                 _ => Arrangement::Logical,
             };
         }
@@ -826,6 +828,14 @@ impl App {
     /// Starts drawing a large picture of the flat view into `path`.
     fn start_export(&mut self, ctx: &egui::Context, dialog: export::Dialog, path: PathBuf) {
         let Some(doc) = &self.doc else { return };
+        if doc.layout.stacked() {
+            *self.export_result.lock().unwrap() = Some("Stacked tensors have no flat view to export".into());
+            if let Some(shot) = &self.shot {
+                eprintln!("error: stacked tensors have no flat view to export");
+                shot.done.store(true, Ordering::Relaxed);
+            }
+            return;
+        }
         let area = self.export_area(doc, &dialog);
         let plan = export::Plan::new(
             doc,
@@ -1000,7 +1010,7 @@ impl eframe::App for App {
             self.canvas.explained = group.or_else(|| tensor().map(|t| canvas::Explained::Tensor(t as u32)));
         }
         egui::CentralPanel::no_frame().show(ui, |ui| match &self.doc {
-            Some(doc) if self.settings.view.columns => self.scene.show(
+            Some(doc) if self.settings.view.three_d() => self.scene.show(
                 ui,
                 frame.wgpu_render_state(),
                 &mut self.canvas,

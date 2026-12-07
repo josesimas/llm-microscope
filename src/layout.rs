@@ -66,6 +66,11 @@ pub struct Layout {
     /// what is laid out, or the square of all weights wound into a spiral and its side. It is
     /// drawn as the tensor [`ALL`], or as [`SPIRAL`], [`ROUND`] and the like.
     pub all: Option<(Band, u32)>,
+    /// How high each tensor floats above the first one, where the tensors are stacked one
+    /// above the other instead of lying side by side. Empty in every other arrangement.
+    pub lift: Vec<f64>,
+    /// The distance from one tensor of the stack to the next.
+    pub lift_step: f64,
 }
 
 /// Where the weights are placed.
@@ -86,10 +91,13 @@ pub enum Arrangement {
     SpiralBack,
     /// As [`Arrangement::RoundSpiral`], from the end of the file.
     RoundSpiralBack,
+    /// Every tensor in its own shape, one above the other in the order the data flows through
+    /// them. Only drawn in 3D.
+    Stacked,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 7] = [
+    pub const ALL: [Arrangement; 8] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -97,6 +105,7 @@ impl Arrangement {
         Arrangement::RoundSpiral,
         Arrangement::SpiralBack,
         Arrangement::RoundSpiralBack,
+        Arrangement::Stacked,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -107,6 +116,7 @@ impl Arrangement {
             Arrangement::RoundSpiral => "Round spiral",
             Arrangement::SpiralBack => "Square spiral, inverse",
             Arrangement::RoundSpiralBack => "Round spiral, inverse",
+            Arrangement::Stacked => "Stacked (3D)",
         }
     }
 }
@@ -128,6 +138,29 @@ impl Layout {
         }
     }
 
+    /// Whether the tensors are stacked one above the other.
+    pub fn stacked(&self) -> bool {
+        !self.lift.is_empty()
+    }
+
+    /// How high a tensor floats; 0 where the tensors are not stacked.
+    pub fn lift_of(&self, tensor: u32) -> f64 {
+        self.lift.get(tensor as usize).copied().unwrap_or(0.0)
+    }
+
+    /// The height of the topmost tensor of the stack.
+    pub fn top(&self) -> f64 {
+        self.lift.iter().copied().fold(0.0, f64::max)
+    }
+
+    /// The row and column of one tensor under a world position.
+    pub fn hit_in(&self, tensor: u32, x: f64, y: f64) -> Option<(u32, u64, u64)> {
+        let band = self.bands_of(tensor).iter().find(|b| b.rect.contains(x, y))?;
+        let row = band.row0 + ((y - band.rect.y) as u64).min(band.rows.saturating_sub(1));
+        let col = ((x - band.rect.x) as u64).min((band.rect.w as u64).saturating_sub(1));
+        Some((tensor, row, col))
+    }
+
     /// The tensor under a world position.
     pub fn tensor_at(&self, x: f64, y: f64) -> Option<u32> {
         let group = self.groups.iter().find(|g| g.rect.contains(x, y))?;
@@ -141,11 +174,7 @@ impl Layout {
 
     /// The tensor, row and column under a world position.
     pub fn hit(&self, x: f64, y: f64) -> Option<(u32, u64, u64)> {
-        let t = self.tensor_at(x, y)?;
-        let band = self.bands_of(t).iter().find(|b| b.rect.contains(x, y))?;
-        let row = band.row0 + ((y - band.rect.y) as u64).min(band.rows.saturating_sub(1));
-        let col = ((x - band.rect.x) as u64).min((band.rect.w as u64).saturating_sub(1));
-        Some((t, row, col))
+        self.hit_in(self.tensor_at(x, y)?, x, y)
     }
 }
 
@@ -326,7 +355,80 @@ pub fn layout(model: &Model) -> Layout {
                 .collect()
         })
         .collect();
-    Layout { rects, bands, groups, bounds: bounds.unwrap_or_default(), wrap: 0, all: None }
+    Layout { rects, bands, groups, bounds: bounds.unwrap_or_default(), wrap: 0, all: None, ..Layout::default() }
+}
+
+/// How many times taller than wide a stack of tensors is made, where there is room for it.
+const STACK_ASPECT: f64 = 6.0;
+
+/// Whether a tensor outside the numbered blocks comes before them: the embeddings do, and
+/// what remains (the last normalization, the output head) comes after.
+fn feeds_blocks(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    ["embd", "embed", "wte", "wpe", "token_types", "patch", "pos_"].iter().any(|part| name.contains(part))
+}
+
+/// The logical arrangement stood up: every tensor keeps its shape and is centred on one
+/// vertical axis, with the embeddings at the bottom, the blocks above them in order, each with
+/// its tensors in the order of the file, and the output head at the top.
+fn stacked(model: &Model) -> Layout {
+    let mut out = layout(model);
+    let outside = |g: &Group| g.label == "model";
+    let mut order: Vec<(usize, u32)> = Vec::new();
+    for (index, group) in out.groups.iter().enumerate().filter(|(_, g)| outside(g)) {
+        order.extend(
+            group.tensors.iter().filter(|&&t| feeds_blocks(&model.tensors[t as usize].name)).map(|&t| (index, t)),
+        );
+    }
+    for (index, group) in out.groups.iter().enumerate().filter(|(_, g)| !outside(g)) {
+        order.extend(group.tensors.iter().map(|&t| (index, t)));
+    }
+    for (index, group) in out.groups.iter().enumerate().filter(|(_, g)| outside(g)) {
+        let mut last: Vec<u32> =
+            group.tensors.iter().copied().filter(|&t| !feeds_blocks(&model.tensors[t as usize].name)).collect();
+        // The largest is the output head; the normalization before it lies under it.
+        last.sort_by_key(|&t| model.tensors[t as usize].count);
+        order.extend(last.into_iter().map(|t| (index, t)));
+    }
+
+    // A step that makes the whole stack a few times as tall as a tensor of the usual size is
+    // wide, as it is usually drawn, but never so small that the tensors touch.
+    let mut sizes: Vec<f64> = out.rects.iter().flatten().map(|r| r.w.max(r.h)).collect();
+    sizes.sort_by(f64::total_cmp);
+    let usual = sizes.get(sizes.len() / 2).copied().unwrap_or(1.0);
+    let steps = order.len() as f64 + 1.5 * out.groups.len() as f64;
+    out.lift_step = (STACK_ASPECT * usual / steps.max(1.0)).clamp(0.02 * usual, 0.14 * usual);
+    out.lift = vec![0.0; model.tensors.len()];
+    let (mut at, mut last_group) = (0.0, None);
+    for &(group, tensor) in &order {
+        // Blocks are kept further apart than the tensors of one block.
+        if last_group.is_some_and(|g| g != group) {
+            at += 1.5 * out.lift_step;
+        }
+        last_group = Some(group);
+        out.lift[tensor as usize] = at;
+        at += out.lift_step;
+    }
+
+    // Centre every tensor on the axis.
+    let mut bounds: Option<Rect64> = None;
+    for (rect, bands) in out.rects.iter_mut().zip(&mut out.bands) {
+        let Some(rect) = rect else { continue };
+        let (dx, dy) = (-rect.x - rect.w / 2.0, -rect.y - rect.h / 2.0);
+        (rect.x, rect.y) = (rect.x + dx, rect.y + dy);
+        for band in bands {
+            (band.rect.x, band.rect.y) = (band.rect.x + dx, band.rect.y + dy);
+        }
+        bounds = Some(bounds.map_or(*rect, |b| b.union(rect)));
+    }
+    for group in &mut out.groups {
+        let mut rects = group.tensors.iter().filter_map(|&t| out.rects[t as usize]);
+        if let Some(first) = rects.next() {
+            group.rect = rects.fold(first, |a, r| a.union(&r));
+        }
+    }
+    out.bounds = bounds.unwrap_or_default();
+    out
 }
 
 /// The width of one rectangle that holds `total` weights: a multiple of three, so that RGB
@@ -340,6 +442,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
     let n = model.tensors.len();
     match arrangement {
         Arrangement::Logical => layout(model),
+        Arrangement::Stacked => stacked(model),
         Arrangement::Physical => {
             // In the order of the file. Every tensor starts a new row, so the last row of
             // each is only partly filled.
@@ -373,6 +476,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 bounds: rect,
                 wrap: 0,
                 all: Some((Band { rect, row0: 0, rows }, width as u32)),
+                ..Layout::default()
             }
         }
         Arrangement::Spiral | Arrangement::RoundSpiral | Arrangement::SpiralBack | Arrangement::RoundSpiralBack => {
@@ -394,6 +498,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 bounds: rect,
                 wrap: 0,
                 all: Some((Band { rect, row0: 0, rows: side }, side as u32)),
+                ..Layout::default()
             }
         }
     }
@@ -455,6 +560,37 @@ mod tests {
         assert_eq!(block_of("7.weight"), Some(("", 7)));
         assert_eq!(block_of("token_embd.weight"), None);
         assert_eq!(block_of("layer1x.weight"), None);
+    }
+
+    #[test]
+    fn stacked_tensors_follow_the_flow_of_the_data() {
+        let model = model(&[
+            ("output.weight", [1000, 64]),
+            ("token_embd.weight", [1000, 64]),
+            ("blk.1.attn_q.weight", [64, 64]),
+            ("blk.0.attn_q.weight", [64, 64]),
+            ("blk.0.ffn_up.weight", [128, 64]),
+            ("output_norm.weight", [64, 1]),
+        ]);
+        let s = arrange(&model, Arrangement::Stacked);
+        assert!(s.stacked() && !arrange(&model, Arrangement::Logical).stacked());
+        // Embedding, block 0, block 1, the last normalization, the output head.
+        let lifts: Vec<f64> = [1, 3, 4, 2, 5, 0].iter().map(|&t| s.lift_of(t)).collect();
+        assert_eq!(lifts[0], 0.0);
+        assert!(lifts.windows(2).all(|w| w[0] < w[1]), "{lifts:?}");
+        assert_eq!(s.top(), lifts[5]);
+        // Tensors of one block are one step apart, blocks further.
+        assert!((lifts[2] - lifts[1] - s.lift_step).abs() < 1e-9);
+        assert!(lifts[3] - lifts[2] > 2.0 * s.lift_step);
+        // Every tensor keeps its shape and is centred on the axis.
+        for t in 0..6 {
+            let r = s.rect(t).unwrap();
+            assert!((r.x + r.w / 2.0).abs() < 1e-9 && (r.y + r.h / 2.0).abs() < 1e-9);
+        }
+        assert_eq!(s.rect(3).map(|r| (r.w, r.h)), Some((64.0, 64.0)));
+        assert_eq!(s.hit_in(3, -32.0, -32.0), Some((3, 0, 0)));
+        assert_eq!(s.hit_in(3, 31.5, 31.5), Some((3, 63, 63)));
+        assert_eq!(s.hit_in(3, 40.0, 0.0), None);
     }
 
     fn model(names_shapes: &[(&str, [u64; 2])]) -> Model {

@@ -100,6 +100,15 @@ pub struct ViewSettings {
     pub background: Background,
     /// Where the weights are placed.
     pub arrangement: Arrangement,
+    /// The space between stacked tensors, as a multiple of the usual.
+    pub spacing: f32,
+}
+
+impl ViewSettings {
+    /// Whether the 3D view is drawn: when asked for, and always for the stacked tensors.
+    pub fn three_d(&self) -> bool {
+        self.columns || self.arrangement == Arrangement::Stacked
+    }
 }
 
 impl Default for ViewSettings {
@@ -114,6 +123,7 @@ impl Default for ViewSettings {
             lines: false,
             background: Background::Dark,
             arrangement: Arrangement::Logical,
+            spacing: 1.0,
         }
     }
 }
@@ -229,6 +239,9 @@ pub struct Canvas {
     pub fit_all: bool,
     /// Set to fit one tensor on the next frame.
     pub fit_tensor: Option<u32>,
+    /// The height of the stack of tensors the 3D view shows, which zooming out must make room
+    /// for; 0 when they lie on the ground.
+    pub tall: f64,
     /// How long a contribution tile takes to fade into the one for the next token. `None`
     /// swaps them at once.
     pub fade: Option<Duration>,
@@ -259,6 +272,7 @@ impl Default for Canvas {
             rect: Rect::NOTHING,
             fit_all: true,
             fit_tensor: None,
+            tall: 0.0,
             fade: None,
             highlight: None,
             explained: None,
@@ -336,7 +350,9 @@ impl Canvas {
     }
 
     pub(super) fn min_zoom(&self, doc: &Doc) -> f64 {
-        Camera::fit_zoom(&doc.layout.bounds, self.rect.width() as f64, self.rect.height() as f64) * 0.5
+        let fit = Camera::fit_zoom(&doc.layout.bounds, self.rect.width() as f64, self.rect.height() as f64);
+        let fit = if self.tall > 0.0 { fit.min(self.rect.height() as f64 / self.tall) } else { fit };
+        fit * 0.5
     }
 
     pub fn zoom_by(&mut self, doc: &Doc, factor: f64) {
@@ -372,7 +388,13 @@ impl Canvas {
 
     /// What lies at a point of the layout.
     pub(super) fn hover_at(&self, doc: &Doc, mapping: &Mapping, wx: f64, wy: f64) -> Option<Hover> {
-        let (mut t, row, col) = doc.layout.hit(wx, wy)?;
+        let (t, row, col) = doc.layout.hit(wx, wy)?;
+        self.hover_of(doc, mapping, t, row, col)
+    }
+
+    /// What lies in a row and column of a tensor of the layout.
+    pub(super) fn hover_of(&self, doc: &Doc, mapping: &Mapping, t: u32, row: u64, col: u64) -> Option<Hover> {
+        let mut t = t;
         // On the spiral the position stands for a weight of one of the tensors.
         let wound = if t >= WHOLE && t != ALL {
             let Some((tensor, index)) = doc.store.wound_at(t, row, col) else {
@@ -440,6 +462,7 @@ impl Canvas {
         selected: &mut Option<u32>,
     ) {
         self.frame += 1;
+        self.tall = 0.0;
         let rect = ui.available_rect_before_wrap();
         self.rect = rect;
         let response = ui.allocate_rect(rect, Sense::click_and_drag());

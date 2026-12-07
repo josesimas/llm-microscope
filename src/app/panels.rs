@@ -93,7 +93,7 @@ impl App {
                     ui.close();
                     self.export_requested = true;
                 }
-                let flat = self.doc.is_some() && !self.settings.view.columns;
+                let flat = self.doc.is_some() && !self.settings.view.three_d();
                 let large = ui
                     .add_enabled(flat, egui::Button::new("Export large PNG for printing…"))
                     .on_hover_text("Draws the flat view at a resolution of your choice, far beyond that of the window.")
@@ -661,6 +661,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "One disc of all weights in the order they have in the file, wound into a round spiral: the first weight is in the middle and the others go round it in rings one weight thick.",
                 "The square spiral from the end of the file backwards: the last weight is in the middle and the first one outermost.",
                 "The round spiral from the end of the file backwards: the last weight is in the middle and the first one at the rim.",
+                "Every tensor in its own shape, one floating above the other as a network is usually drawn: the embedding at the bottom, the blocks above it in order and the output on top. Drawn in 3D.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
                 ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);
@@ -669,15 +670,27 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
         ui.end_row();
 
         ui.label("View");
+        let stacked = view.arrangement == Arrangement::Stacked;
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut view.columns, false, "Flat");
+            // Tensors that are stacked can only be drawn in 3D.
+            let mut columns = view.columns || stacked;
+            ui.add_enabled_ui(!stacked, |ui| ui.selectable_value(&mut columns, false, "Flat"));
+            if !stacked {
+                view.columns = columns;
+            }
             ui.selectable_value(&mut view.columns, true, "3D columns").on_hover_text(
                 "Each weight is a column as high as its value; zoomed out, as high as what \"Zoomed out\" makes of                  the weights under it. Drag to turn, right-drag or Shift-drag to move, scroll to zoom.",
             );
         });
         ui.end_row();
 
-        if view.columns {
+        if stacked {
+            ui.label("Spacing");
+            ui.add(egui::Slider::new(&mut view.spacing, 0.25..=16.0).logarithmic(true))
+                .on_hover_text("The space between one tensor of the stack and the next.");
+            ui.end_row();
+        }
+        if view.three_d() {
             ui.label("Height");
             ui.add(egui::Slider::new(&mut view.column_height, 0.05..=4.0).logarithmic(true));
             ui.end_row();
