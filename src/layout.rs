@@ -2,7 +2,7 @@
 //! occupies a rectangle `cols` wide and `rows` tall.
 
 use crate::pyramid::spiral::Order;
-use crate::pyramid::{ALL, ROUND, ROUND_BACK, SPIRAL, SPIRAL_BACK, WHOLE};
+use crate::pyramid::{ALL, ROUND, ROUND_BACK, SPIRAL, SPIRAL_BACK, WHOLE, disc, disc_of};
 use crate::source::Model;
 use serde::{Deserialize, Serialize};
 
@@ -66,6 +66,9 @@ pub struct Layout {
     /// what is laid out, or the square of all weights wound into a spiral and its side. It is
     /// drawn as the tensor [`ALL`], or as [`SPIRAL`], [`ROUND`] and the like.
     pub all: Option<(Band, u32)>,
+    /// The square of each group whose weights are wound into a round spiral of their own, where
+    /// that is what is laid out. It is drawn as the tensor [`disc`] of the group.
+    pub discs: Vec<Option<Band>>,
     /// How high each tensor floats above the first one, where the tensors are stacked one
     /// above the other instead of lying side by side. Empty in every other arrangement.
     pub lift: Vec<f64>,
@@ -94,10 +97,12 @@ pub enum Arrangement {
     /// Every tensor in its own shape, one above the other in the order the data flows through
     /// them. Only drawn in 3D.
     Stacked,
+    /// The groups of the logical arrangement, the weights of each wound into a round spiral.
+    BlockSpirals,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 8] = [
+    pub const ALL: [Arrangement; 9] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -106,6 +111,7 @@ impl Arrangement {
         Arrangement::SpiralBack,
         Arrangement::RoundSpiralBack,
         Arrangement::Stacked,
+        Arrangement::BlockSpirals,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -117,6 +123,7 @@ impl Arrangement {
             Arrangement::SpiralBack => "Square spiral, inverse",
             Arrangement::RoundSpiralBack => "Round spiral, inverse",
             Arrangement::Stacked => "Stacked (3D)",
+            Arrangement::BlockSpirals => "Round spiral per block",
         }
     }
 }
@@ -124,6 +131,9 @@ impl Arrangement {
 impl Layout {
     /// The rectangle of a tensor, or of [`ALL`].
     pub fn rect(&self, tensor: u32) -> Option<Rect64> {
+        if let Some(band) = self.disc(tensor) {
+            return Some(band.rect);
+        }
         match &self.all {
             Some((band, _)) if tensor >= WHOLE => Some(band.rect),
             _ => self.rects.get(tensor as usize).copied().flatten(),
@@ -132,10 +142,18 @@ impl Layout {
 
     /// The bands of a tensor, or of [`ALL`].
     pub fn bands_of(&self, tensor: u32) -> &[Band] {
+        if let Some(band) = self.disc(tensor) {
+            return std::slice::from_ref(band);
+        }
         match &self.all {
             Some((band, _)) if tensor >= WHOLE => std::slice::from_ref(band),
             _ => self.bands.get(tensor as usize).map_or(&[], Vec::as_slice),
         }
+    }
+
+    /// The square of the group that `tensor` stands for, where groups are wound into spirals.
+    pub fn disc(&self, tensor: u32) -> Option<&Band> {
+        self.discs.get(disc_of(tensor)?)?.as_ref()
     }
 
     /// Whether the tensors are stacked one above the other.
@@ -358,6 +376,61 @@ pub fn layout(model: &Model) -> Layout {
     Layout { rects, bands, groups, bounds: bounds.unwrap_or_default(), wrap: 0, all: None, ..Layout::default() }
 }
 
+/// The groups of the logical arrangement, each as one disc: its weights in the order of the
+/// file, wound into a round spiral. The discs follow each other in rows; small ones are put
+/// one under the other beside a large one.
+fn block_spirals(model: &Model) -> Layout {
+    let n = model.tensors.len();
+    let mut groups = layout(model).groups;
+    let sides: Vec<f64> = groups
+        .iter()
+        .map(|g| match Order::of(model, &g.tensors).total() {
+            0 => 0.0,
+            total => (2 * crate::pyramid::round::rings_for(total) + 1) as f64,
+        })
+        .collect();
+    let area: f64 = sides.iter().map(|s| s * s).sum();
+    let row_w = ((area * ASPECT).sqrt() * 1.15).max(sides.iter().copied().fold(0.0, f64::max));
+    // Where the next column starts, the top of the row, its height, and in the column being
+    // filled its width and how much of the height is taken.
+    let (mut x, mut y, mut row_h, mut col_w, mut col_h) = (0.0f64, 0.0f64, 0.0f64, 0.0f64, 0.0f64);
+    let mut discs = vec![None; groups.len()];
+    let mut bounds: Option<Rect64> = None;
+    for (index, group) in groups.iter_mut().enumerate() {
+        let side = sides[index];
+        group.tensors = Vec::new();
+        group.rect = Rect64::default();
+        if side == 0.0 {
+            continue;
+        }
+        let under = col_h > 0.0 && side <= col_w && col_h + GROUP_GAP + side <= row_h;
+        if !under {
+            if col_h > 0.0 {
+                x += col_w + GROUP_GAP;
+            }
+            if x > 0.0 && x + side > row_w {
+                (x, y, row_h) = (0.0, y + row_h + GROUP_GAP, 0.0);
+            }
+            (row_h, col_w, col_h) = (row_h.max(side), side, 0.0);
+        }
+        let top = if under { y + col_h + GROUP_GAP } else { y };
+        col_h = top - y + side;
+        let rect = Rect64 { x, y: top, w: side, h: side };
+        discs[index] = Some(Band { rect, row0: 0, rows: side as u64 });
+        group.tensors = vec![disc(index)];
+        group.rect = rect;
+        bounds = Some(bounds.map_or(rect, |b| b.union(&rect)));
+    }
+    Layout {
+        rects: vec![None; n],
+        bands: vec![Vec::new(); n],
+        groups,
+        bounds: bounds.unwrap_or_default(),
+        discs,
+        ..Layout::default()
+    }
+}
+
 /// How many times taller than wide a stack of tensors is made, where there is room for it.
 const STACK_ASPECT: f64 = 6.0;
 
@@ -443,6 +516,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
     match arrangement {
         Arrangement::Logical => layout(model),
         Arrangement::Stacked => stacked(model),
+        Arrangement::BlockSpirals => block_spirals(model),
         Arrangement::Physical => {
             // In the order of the file. Every tensor starts a new row, so the last row of
             // each is only partly filled.
@@ -560,6 +634,35 @@ mod tests {
         assert_eq!(block_of("7.weight"), Some(("", 7)));
         assert_eq!(block_of("token_embd.weight"), None);
         assert_eq!(block_of("layer1x.weight"), None);
+    }
+
+    #[test]
+    fn groups_wound_into_discs() {
+        let model = model(&[
+            ("token_embd.weight", [1000, 64]),
+            ("blk.0.attn_q.weight", [64, 64]),
+            ("blk.0.ffn_up.weight", [128, 64]),
+            ("blk.1.attn_q.weight", [64, 64]),
+        ]);
+        let logical = arrange(&model, Arrangement::Logical);
+        let s = arrange(&model, Arrangement::BlockSpirals);
+        // One disc per group, in the same order, named by a number of its own.
+        assert_eq!(s.groups.len(), logical.groups.len());
+        for (index, (group, was)) in s.groups.iter().zip(&logical.groups).enumerate() {
+            assert_eq!((group.label.as_str(), &group.tensors), (was.label.as_str(), &vec![disc(index)]));
+            let total: u64 = was.tensors.iter().map(|&t| model.tensors[t as usize].count).sum();
+            let side = (2 * crate::pyramid::round::rings_for(total) + 1) as f64;
+            let r = s.rect(disc(index)).unwrap();
+            assert_eq!((r.w, r.h, group.rect), (side, side, r));
+            assert_eq!(s.hit(r.x + 0.5, r.y + 0.5), Some((disc(index), 0, 0)));
+            assert_eq!(s.bands_of(disc(index)).len(), 1);
+        }
+        // No two overlap, and no tensor has a rectangle of its own.
+        let rects: Vec<Rect64> = s.groups.iter().map(|g| g.rect).collect();
+        for (i, a) in rects.iter().enumerate() {
+            assert!(rects[i + 1..].iter().all(|b| !a.intersects(b)), "{rects:?}");
+        }
+        assert!(s.rect(0).is_none() && s.rect(disc(9)).is_none() && s.rect(ALL).is_none());
     }
 
     #[test]

@@ -129,9 +129,14 @@ of them.
   close together the stack looks like the usual picture, further apart you can look between
   them. Right-drag or Shift-drag moves up and down the stack, and double-clicking the
   background shows all of it again.
+- **Round spiral per block** keeps the groups of the logical arrangement, but draws each as
+  one disc: all the weights of a block in the order of the file, wound into a round spiral
+  from the middle, so each tensor is a ring of its block. The discs follow each other in rows,
+  with the tensors outside the blocks (embedding, output) as the first, larger one. Pointing
+  and clicking work as on the other spirals, and the name of a disc explains its block.
 
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
-`square-inverse`, `round-inverse` or `stacked`.
+`square-inverse`, `round-inverse`, `stacked` or `block-spirals`.
 
 ## Printing
 

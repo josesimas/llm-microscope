@@ -13,6 +13,6 @@ pub use build::{Activations, Reference, Scale};
 pub use stats::{Aggregate, TensorStats};
 pub use store::{BuildState, TileStore};
 pub use tile::{
-    ALL, Geom, ROUND, ROUND_BACK, SPIRAL, SPIRAL_BACK, STORED_LEVEL, TILE, Texel, Tile, TileData, TileKey, View,
-    ViewMode, WHOLE, wound,
+    ALL, DISC, Geom, ROUND, ROUND_BACK, SPIRAL, SPIRAL_BACK, STORED_LEVEL, TILE, Texel, Tile, TileData, TileKey, View,
+    ViewMode, WHOLE, disc, disc_of, wound,
 };

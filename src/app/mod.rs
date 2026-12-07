@@ -11,7 +11,7 @@ mod video;
 use canvas::{Canvas, ViewSettings};
 use llm_microscope::layout::{self, Arrangement, Layout};
 use llm_microscope::mapping::{self, Colormap, Display, Mapping};
-use llm_microscope::pyramid::{Aggregate, Geom, TensorStats, TileStore, View, ViewMode, WHOLE, wound};
+use llm_microscope::pyramid::{Aggregate, Geom, TensorStats, TileStore, View, ViewMode, WHOLE, disc_of, wound};
 use llm_microscope::source::Model;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -86,6 +86,7 @@ impl Doc {
     /// The view of a tensor (or of all weights together) in the current arrangement.
     pub fn view(&self, tensor: u32, mode: ViewMode) -> View {
         let wrap = match self.layout.all {
+            _ if let Some(band) = self.layout.disc(tensor) => band.rows as u32,
             Some((_, width)) if tensor >= WHOLE => width,
             _ => self.layout.wrap,
         };
@@ -105,6 +106,9 @@ impl Doc {
         match self.model.tensors.get(tensor as usize) {
             Some(meta) => format!("{}  ·  {}  ·  {}", meta.name, meta.shape_string(), meta.dtype.name()),
             None => match wound(tensor) {
+                _ if let Some(group) = disc_of(tensor).and_then(|g| self.layout.groups.get(g)) => {
+                    format!("{}  ·  all its weights, in a round spiral", group.label)
+                }
                 Some((round, back)) => format!(
                     "All weights, in a {} spiral from the {} in the file",
                     if round { "round" } else { "square" },
@@ -121,7 +125,7 @@ impl Doc {
         let index = match what {
             canvas::Explained::Group(index) => index,
             // The rectangle of all weights in order of value is explained as its group.
-            canvas::Explained::Tensor(t) if (t as usize) >= self.model.tensors.len() => 0,
+            canvas::Explained::Tensor(t) if (t as usize) >= self.model.tensors.len() => disc_of(t).unwrap_or(0),
             canvas::Explained::Tensor(t) => return llm_microscope::explain::explain_tensor(&self.model, t),
         };
         let group = self.layout.groups.get(index)?;
@@ -156,6 +160,13 @@ impl Doc {
                     .to_string(),
             ),
             Arrangement::Stacked => return Some(llm_microscope::explain::explain(&self.model, group)),
+            // The disc of a group is explained as the group it is made of.
+            Arrangement::BlockSpirals => {
+                let (title, text) = llm_microscope::explain::explain(&self.model, self.logical.groups.get(index)?);
+                let how = "Here all its weights are wound into one round spiral, in the order of the file: the first \
+                           in the middle, the last at the rim. Point at a weight to see which tensor it belongs to.";
+                (title, format!("{text}\n\n{how}"))
+            }
             Arrangement::SpiralBack | Arrangement::RoundSpiralBack => (
                 "All weights, in a spiral from the end".to_string(),
                 "Every weight of the model wound into a spiral from the end of the file backwards: the last weight \
@@ -422,6 +433,7 @@ impl App {
                 "square-inverse" => Arrangement::SpiralBack,
                 "round-inverse" => Arrangement::RoundSpiralBack,
                 "stacked" => Arrangement::Stacked,
+                "block-spirals" => Arrangement::BlockSpirals,
                 _ => Arrangement::Logical,
             };
         }

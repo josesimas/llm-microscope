@@ -662,6 +662,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "The square spiral from the end of the file backwards: the last weight is in the middle and the first one outermost.",
                 "The round spiral from the end of the file backwards: the last weight is in the middle and the first one at the rim.",
                 "Every tensor in its own shape, one floating above the other as a network is usually drawn: the embedding at the bottom, the blocks above it in order and the output on top. Drawn in 3D.",
+                "The groups of the logical arrangement, each as one disc: all the weights of a block in the order of the file, wound into a round spiral.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
                 ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);

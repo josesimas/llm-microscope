@@ -113,8 +113,14 @@ pub struct Order {
 impl Order {
     /// Every tensor that can be read, by file and place in it.
     pub fn new(model: &Model) -> Self {
+        let all: Vec<u32> = (0..model.tensors.len() as u32).collect();
+        Self::of(model, &all)
+    }
+
+    /// Those of `tensors` that can be read, by file and place in it.
+    pub fn of(model: &Model, tensors: &[u32]) -> Self {
         let mut tensors: Vec<u32> =
-            (0..model.tensors.len() as u32).filter(|&t| model.tensors[t as usize].drawable()).collect();
+            tensors.iter().copied().filter(|&t| model.tensors.get(t as usize).is_some_and(|m| m.drawable())).collect();
         tensors.retain(|&t| model.tensors[t as usize].count > 0);
         tensors.sort_by_key(|&t| (model.tensors[t as usize].file, model.tensors[t as usize].offset));
         let mut starts = Vec::with_capacity(tensors.len() + 1);

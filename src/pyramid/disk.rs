@@ -264,7 +264,9 @@ pub fn sorted_path(model_dir: &Path, view: View, minus: Option<&Path>) -> PathBu
     let mut h = blake3::Hasher::new();
     h.update(&CACHE_VERSION.to_le_bytes());
     h.update(&[super::tile::STORED_LEVEL]);
+    let group = super::tile::disc_of(view.tensor).map(|g| format!("disc {g}"));
     let what = match view.tensor {
+        _ if let Some(group) = &group => group.as_str(),
         super::tile::SPIRAL => "spiral",
         super::tile::ROUND => "round",
         super::tile::SPIRAL_BACK => "spiral back",

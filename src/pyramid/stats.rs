@@ -195,6 +195,20 @@ pub fn sample_stats_with(mut reader: Reader, tensor: u32) -> Result<TensorStats>
         }
     }
 
+    // A spiral mixes tensors whose weights differ in size by orders of magnitude. A few large
+    // ones in the sample would stretch the colour scale until all the others look alike, so
+    // the extreme hundredth at each end is drawn in to the rest.
+    let mut clip = None;
+    if super::tile::wound(tensor).is_some() {
+        let mut sorted: Vec<f32> = sample.iter().copied().filter(|v| v.is_finite()).collect();
+        if sorted.len() >= 200 {
+            sorted.sort_by(f32::total_cmp);
+            let (lo, hi) = (sorted[sorted.len() / 100], sorted[sorted.len() - 1 - sorted.len() / 100]);
+            sample.iter_mut().filter(|v| v.is_finite()).for_each(|v| *v = v.clamp(lo, hi));
+            clip = Some((lo, hi));
+        }
+    }
+
     let mut all = Accum::default();
     let mut abs = Accum::default();
     for &v in &sample {
@@ -262,6 +276,9 @@ pub fn sample_stats_with(mut reader: Reader, tensor: u32) -> Result<TensorStats>
             for r in py * s..(py * s + s).min(geom.rows) {
                 let valid = reader.read_row(r, px * s, &mut buf[..len])?;
                 for part in valid.parts() {
+                    if let Some((lo, hi)) = clip {
+                        buf[part.clone()].iter_mut().filter(|v| v.is_finite()).for_each(|v| *v = v.clamp(lo, hi));
+                    }
                     patch.add_slice(&buf[part]);
                 }
             }

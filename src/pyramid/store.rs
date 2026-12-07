@@ -10,7 +10,7 @@ use super::round::Round;
 use super::sorted::Sorted;
 use super::spiral::Order;
 use super::stats::{TensorStats, sample_stats_with};
-use super::tile::{ALL, Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode, WHOLE, wound};
+use super::tile::{ALL, Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode, WHOLE, disc_of, wound};
 use crate::source::Model;
 use anyhow::{Context, Result};
 use lru::LruCache;
@@ -73,6 +73,8 @@ struct Inner {
     spiral: Arc<Order>,
     /// The round spiral that holds them, once it has been asked for.
     round: std::sync::OnceLock<Arc<Round>>,
+    /// The same two for the tensors of each group of the logical layout, once asked for.
+    discs: std::sync::OnceLock<Vec<Disc>>,
     /// One sort at a time.
     sorting: Mutex<()>,
     /// The width tensors are wrapped to in the views that are built in the background.
@@ -87,6 +89,9 @@ struct Inner {
     started: std::time::Instant,
     repaint: Box<dyn Fn() + Send + Sync>,
 }
+
+/// The tensors of one group in the order of the file, and the round spiral that holds them.
+type Disc = (Arc<Order>, std::sync::OnceLock<Arc<Round>>);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Progress {
@@ -136,6 +141,7 @@ impl TileStore {
             sorted: Mutex::new(HashMap::new()),
             spiral,
             round: std::sync::OnceLock::new(),
+            discs: std::sync::OnceLock::new(),
             sorting: Mutex::new(()),
             wrap: AtomicU32::new(0),
             wake: Condvar::new(),
@@ -268,9 +274,9 @@ impl TileStore {
     /// nobody has. While the contributions of a new token are being sorted, the geometry is
     /// that of an earlier token, to keep its picture in place.
     pub fn sorted_geom(&self, view: View) -> Option<(Geom, bool)> {
-        let order = &self.inner.spiral;
-        if let Some((round, _)) = wound(view.tensor) {
-            let side = if round { self.inner.round().side() } else { order.side() };
+        if wound(view.tensor).is_some() {
+            let (order, round, _) = self.inner.wound_parts(view.tensor)?;
+            let side = round.map_or(order.side(), |r| r.side());
             return Some((Geom::square(side, order.total(), view.mode), true));
         }
         let key = view.mode.whole();
@@ -293,16 +299,15 @@ impl TileStore {
     }
 
     /// The tensor, and the place in it, of the weight in column `col` of row `row` of a view of
-    /// all weights wound into a spiral.
+    /// weights wound into a spiral.
     pub fn wound_at(&self, tensor: u32, row: u64, col: u64) -> Option<(u32, u64)> {
-        let order = &self.inner.spiral;
-        let (round, back) = wound(tensor)?;
-        let along = if round {
-            let round = self.inner.round();
-            round.index_of(col as i64 - round.rings, row as i64 - round.rings)?
-        } else {
-            let rings = order.rings() as i64;
-            crate::pyramid::spiral::index_of(col as i64 - rings, row as i64 - rings)
+        let (order, round, back) = self.inner.wound_parts(tensor)?;
+        let along = match &round {
+            Some(round) => round.index_of(col as i64 - round.rings, row as i64 - round.rings)?,
+            None => {
+                let rings = order.rings() as i64;
+                crate::pyramid::spiral::index_of(col as i64 - rings, row as i64 - rings)
+            }
         };
         let total = order.total();
         order.locate(if back { total.checked_sub(along + 1)? } else { along })
@@ -488,8 +493,27 @@ impl Inner {
         self.round.get_or_init(|| Arc::new(Round::new(self.spiral.total()))).clone()
     }
 
+    /// What a view of weights wound into a spiral is read from: the tensors in order, the
+    /// table of the spiral if it is a round one, and whether it starts from the end.
+    fn wound_parts(&self, tensor: u32) -> Option<(Arc<Order>, Option<Arc<Round>>, bool)> {
+        let (round, back) = wound(tensor)?;
+        let Some(group) = disc_of(tensor) else {
+            return Some((self.spiral.clone(), round.then(|| self.round()), back));
+        };
+        let discs = self.discs.get_or_init(|| {
+            let groups = crate::layout::layout(&self.model).groups;
+            groups.iter().map(|g| (Arc::new(Order::of(&self.model, &g.tensors)), Default::default())).collect()
+        });
+        let (order, table) = discs.get(group)?;
+        let table = table.get_or_init(|| Arc::new(Round::new(order.total()))).clone();
+        Some((order.clone(), Some(table), false))
+    }
+
     fn reader(&self, view: View) -> Result<Reader<'_>> {
-        if let Some((round, back)) = wound(view.tensor) {
+        if wound(view.tensor).is_some() {
+            let Some((order, round, back)) = self.wound_parts(view.tensor) else {
+                anyhow::bail!("there is no group for view {}", view.tensor);
+            };
             let mode = view.mode.whole();
             let make = move |tensor: u32| {
                 // As on the canvas: tensors that have no codes show their values.
@@ -497,8 +521,7 @@ impl Inner {
                     && !self.model.tensors[tensor as usize].dtype.is_quantized();
                 self.reader(View { tensor, mode: if plain { ViewMode::Scalar } else { mode }, wrap: 0 })
             };
-            let round = round.then(|| self.round());
-            return Ok(Reader::spiral(self.spiral.clone(), round, back, view, Box::new(make)));
+            return Ok(Reader::spiral(order, round, back, view, Box::new(make)));
         }
         if view.tensor == ALL {
             let sorted = self.sorted.lock().unwrap().get(&view.mode.whole()).cloned().flatten();
@@ -598,11 +621,21 @@ impl Inner {
             return;
         }
         self.ensure_stats(stats_key(view));
+        // Another thread may be sampling them right now: wait, or the exact ones below would
+        // find nothing to replace and be lost.
+        while self.shared.lock().unwrap().stats_inflight.contains(&stats_key(view)) {
+            if self.stopping() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
         let mut s = self.shared.lock().unwrap();
         match result {
             Ok(pyramid) => {
                 // RGB channels share the scalar view's statistics.
-                if let (Some(p), false) = (&pyramid, view.mode.channel().is_some()) {
+                // Spirals mix tensors of very different sizes of weights; a few large ones would
+                // stretch an exact scale until the rest is pale, so those keep the sampled one.
+                if let (Some(p), false) = (&pyramid, view.mode.channel().is_some() || wound(view.tensor).is_some()) {
                     let key = stats_key(view);
                     if let Some(old) = s.stats.get(&key) {
                         let exact = old.with_exact(p.top, p.first_level, &p.levels);
@@ -921,6 +954,15 @@ mod tests {
                 None => assert_eq!(t.texel(cx, cy).n, 0, "({x}, {y})"),
             }
         }
+        // The only group of this model wound into a disc of its own is the same disc again.
+        let own = View { tensor: crate::pyramid::tile::disc(0), ..disc };
+        assert_eq!(store.sorted_geom(own).map(|(g, _)| (g.rows, g.count)), Some((side as u64, 200_000)));
+        assert!(store.sorted_geom(View { tensor: crate::pyramid::tile::disc(1), ..disc }).is_none());
+        let middle = TileKey { view: own, level: 0, tx: rings as u32 / 256, ty: rings as u32 / 256 };
+        let t = store.tile_now(middle).unwrap().unwrap();
+        assert_eq!(t.texel(rings as u32 % 256, rings as u32 % 256).mean, values[0]);
+        assert_eq!(store.wound_at(own.tensor, rings as u64, rings as u64), Some((0, 0)));
+
         // The corner of the square lies outside the disc.
         let (k, cx, cy) = key(-rings, -rings);
         let t = wait_for(|| {

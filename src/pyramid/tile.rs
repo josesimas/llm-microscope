@@ -98,10 +98,24 @@ pub const ROUND: u32 = u32::MAX - 2;
 pub const SPIRAL_BACK: u32 = u32::MAX - 3;
 pub const ROUND_BACK: u32 = u32::MAX - 4;
 
-/// The lowest of the numbers that stand for no single tensor.
-pub const WHOLE: u32 = ROUND_BACK;
+/// Stands for the weights of the first group of the logical layout, wound into a round spiral
+/// in the order of the file. The groups after it have the numbers below, down to [`WHOLE`].
+pub const DISC: u32 = u32::MAX - 5;
 
-/// For the numbers that stand for all weights wound into a spiral: whether the spiral is
+/// The lowest of the numbers that stand for no single tensor.
+pub const WHOLE: u32 = u32::MAX - 0xFFFF;
+
+/// The number that stands for the weights of a group wound into a round spiral.
+pub fn disc(group: usize) -> u32 {
+    DISC - (group as u32).min(DISC - WHOLE)
+}
+
+/// The group whose weights a number stands for, if it stands for those of one.
+pub fn disc_of(tensor: u32) -> Option<usize> {
+    (WHOLE..=DISC).contains(&tensor).then(|| (DISC - tensor) as usize)
+}
+
+/// For the numbers that stand for weights wound into a spiral: whether the spiral is
 /// round, and whether it starts from the end of the file.
 pub fn wound(tensor: u32) -> Option<(bool, bool)> {
     match tensor {
@@ -109,6 +123,7 @@ pub fn wound(tensor: u32) -> Option<(bool, bool)> {
         ROUND => Some((true, false)),
         SPIRAL_BACK => Some((false, true)),
         ROUND_BACK => Some((true, true)),
+        _ if disc_of(tensor).is_some() => Some((true, false)),
         _ => None,
     }
 }
