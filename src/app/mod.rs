@@ -1,6 +1,7 @@
 //! The application window: menu, panels, canvas and the glue between them.
 
 mod canvas;
+mod export;
 mod insight;
 mod panels;
 mod run;
@@ -24,7 +25,7 @@ type Pooled = (u64, Option<Arc<TensorStats>>);
 /// An opened model with everything derived from it.
 pub struct Doc {
     pub model: Arc<Model>,
-    pub store: TileStore,
+    pub store: Arc<TileStore>,
     /// Where the weights are drawn.
     pub layout: Layout,
     /// The layout by block, which the tensor list follows whatever is drawn.
@@ -56,6 +57,7 @@ impl Doc {
             cache_root.to_owned(),
             Box::new(move || ctx.request_repaint()),
         );
+        let store = Arc::new(store);
         store.set_background(background);
         Ok(Self {
             model,
@@ -251,9 +253,19 @@ pub struct Options {
     pub video: Option<PathBuf>,
     /// With `screenshot`: wait until every tensor's zoom levels are built.
     pub wait_build: bool,
+    /// Save a large picture of the flat view to this file once everything has loaded, then quit.
+    pub export: Option<PathBuf>,
+    /// With `export`: the width of the picture in pixels.
+    pub export_width: Option<u32>,
+    /// With `export`: the whole picture instead of the part in the window.
+    pub export_whole: bool,
+    /// With `export`: leave the background transparent.
+    pub export_transparent: bool,
 }
 
 struct Shot {
+    /// A large picture instead of one of the window.
+    large: Option<export::Dialog>,
     path: PathBuf,
     quiet_frames: u32,
     requested: bool,
@@ -280,6 +292,10 @@ pub struct App {
     shot: Option<Shot>,
     export_requested: bool,
     export_result: Arc<Mutex<Option<String>>>,
+    /// The window that asks how large a picture to export, while it is open.
+    export_dialog: Option<export::Dialog>,
+    /// The large picture being drawn.
+    export_job: Option<export::Job>,
     /// Values of the selected tensor picked out in the picture, chosen in its distribution chart.
     highlight: Option<mapping::Highlight>,
     /// The video being recorded.
@@ -300,7 +316,7 @@ impl App {
             .map(|d| d.cache_dir().join("pyramids"))
             .unwrap_or_else(|| std::env::temp_dir().join("llm-microscope-cache"));
 
-        let scripted = options.screenshot.is_some();
+        let scripted = options.screenshot.is_some() || options.export.is_some();
         if scripted {
             // Scripted runs start from defaults so that their pictures are reproducible.
             settings.mapping = Mapping::default();
@@ -327,7 +343,13 @@ impl App {
                 }
             };
         }
-        let shot = options.screenshot.take().map(|path| Shot {
+        let large = options.export.is_some().then(|| export::Dialog {
+            width: options.export_width.unwrap_or(8000).clamp(export::MIN_WIDTH, export::MAX_WIDTH),
+            whole: options.export_whole,
+            transparent: options.export_transparent,
+        });
+        let shot = options.export.take().or(options.screenshot.take()).map(|path| Shot {
+            large,
             path,
             quiet_frames: 0,
             requested: false,
@@ -353,6 +375,8 @@ impl App {
             shot,
             export_requested: false,
             export_result: Arc::new(Mutex::new(None)),
+            export_dialog: None,
+            export_job: None,
             highlight: None,
             video: None,
             video_area: egui::Rect::NOTHING,
@@ -672,6 +696,10 @@ impl App {
         if shot.quiet_frames >= 8 || timed_out {
             shot.requested = true;
             let (path, done) = (shot.path.clone(), shot.done.clone());
+            if let Some(dialog) = shot.large {
+                self.start_export(ctx, dialog, path);
+                return;
+            }
             ctx.request_screenshot(move |image| {
                 if let Err(e) = save_png(&path, &image) {
                     eprintln!("cannot save {}: {e:#}", path.display());
@@ -784,6 +812,113 @@ impl App {
     }
 }
 
+impl App {
+    /// The part of the layout a large picture shows.
+    fn export_area(&self, doc: &Doc, dialog: &export::Dialog) -> layout::Rect64 {
+        if dialog.whole {
+            doc.layout.bounds
+        } else {
+            let rect = self.canvas.rect;
+            self.canvas.camera.visible(rect.width() as f64, rect.height() as f64)
+        }
+    }
+
+    /// Starts drawing a large picture of the flat view into `path`.
+    fn start_export(&mut self, ctx: &egui::Context, dialog: export::Dialog, path: PathBuf) {
+        let Some(doc) = &self.doc else { return };
+        let area = self.export_area(doc, &dialog);
+        let plan = export::Plan::new(
+            doc,
+            &self.settings.mapping,
+            self.settings.view.background,
+            self.highlight,
+            area,
+            dialog.width,
+            dialog.transparent,
+        );
+        *self.export_result.lock().unwrap() = None;
+        let ctx = ctx.clone();
+        self.export_job = Some(export::Job::start(doc.store.clone(), plan, path, move || ctx.request_repaint()));
+    }
+
+    /// Passes on the news of the large picture being drawn, and shows the window that asks for one.
+    fn export_ui(&mut self, ctx: &egui::Context) {
+        if let Some(job) = &self.export_job {
+            if let Some(message) = job.finished() {
+                if let Some(shot) = &self.shot {
+                    eprintln!("{message}");
+                    shot.done.store(true, Ordering::Relaxed);
+                }
+                *self.export_result.lock().unwrap() = Some(message);
+                self.export_job = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+        }
+        let (Some(mut dialog), Some(doc)) = (self.export_dialog, &self.doc) else {
+            self.export_dialog = None;
+            return;
+        };
+        let area = self.export_area(doc, &dialog);
+        let (mut open, mut go) = (true, false);
+        egui::Window::new("Export a large PNG").open(&mut open).resizable(false).collapsible(false).show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Area");
+                ui.selectable_value(&mut dialog.whole, false, "What the window shows");
+                ui.selectable_value(&mut dialog.whole, true, "The whole picture");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Width");
+                let range = export::MIN_WIDTH..=export::MAX_WIDTH;
+                ui.add(egui::DragValue::new(&mut dialog.width).range(range).speed(50.0).suffix(" px"));
+                for (label, width) in [("4K", 4000), ("8K", 8000), ("12K", 12_000), ("16K", 16_000), ("24K", 24_000)] {
+                    if ui.small_button(label).clicked() {
+                        dialog.width = width;
+                    }
+                }
+            });
+            ui.checkbox(&mut dialog.transparent, "Transparent background")
+                .on_hover_text("Leaves the paper bare around the weights instead of printing the background.");
+            let (w, h) = (dialog.width, export::height_for(&area, dialog.width));
+            let pixels = w as u64 * h as u64;
+            let cm = |px: u32| px as f64 / export::DPI * 2.54;
+            ui.add_space(4.0);
+            ui.label(format!("{w} × {h} pixels  ·  {:.0} megapixels", pixels as f64 / 1e6));
+            ui.label(format!(
+                "{:.0} × {:.0} cm  ({:.1} × {:.1} in) at {:.0} dpi",
+                cm(w),
+                cm(h),
+                w as f64 / export::DPI,
+                h as f64 / export::DPI,
+                export::DPI
+            ));
+            let per_weight = w as f64 / area.w;
+            ui.weak(if per_weight >= 1.0 {
+                format!("{per_weight:.1} pixels per weight")
+            } else {
+                format!("{:.0} weights per pixel", 1.0 / (per_weight * per_weight))
+            });
+            ui.weak("Only the weights are drawn: no names, outlines or written values.");
+            ui.add_space(4.0);
+            let too_large = pixels > export::MAX_PIXELS;
+            if too_large {
+                ui.colored_label(egui::Color32::from_rgb(255, 120, 110), "Too large: at most 4000 megapixels.");
+            }
+            let busy = self.export_job.is_some();
+            let button = ui.add_enabled(!too_large && !busy && h > 0, egui::Button::new("Export…"));
+            go = button.on_disabled_hover_text(if busy { "A picture is being exported." } else { "" }).clicked();
+        });
+        self.export_dialog = open.then_some(dialog);
+        if go
+            && let Some(path) =
+                rfd::FileDialog::new().add_filter("PNG image", &["png"]).set_file_name("weights-large.png").save_file()
+        {
+            self.export_dialog = None;
+            self.start_export(ctx, dialog, path);
+        }
+    }
+}
+
 fn save_png(path: &Path, image: &egui::ColorImage) -> anyhow::Result<()> {
     let [w, h] = image.resolution();
     let buffer = image::RgbaImage::from_raw(w as u32, h as u32, image.as_raw().to_vec())
@@ -830,6 +965,7 @@ impl eframe::App for App {
             self.export_requested = false;
             self.export_view(&ctx);
         }
+        self.export_ui(&ctx);
 
         let menu = egui::Panel::top("menu").show(ui, |ui| self.menu(ui)).response.rect;
         let status = egui::Panel::bottom("status").show(ui, |ui| self.status(ui)).response.rect;

@@ -1326,6 +1326,7 @@ dependencies = [
  "log",
  "lru",
  "memmap2",
+ "png",
  "proptest",
  "rayon",
  "rfd",

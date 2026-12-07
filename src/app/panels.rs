@@ -93,6 +93,15 @@ impl App {
                     ui.close();
                     self.export_requested = true;
                 }
+                let flat = self.doc.is_some() && !self.settings.view.columns;
+                let large = ui
+                    .add_enabled(flat, egui::Button::new("Export large PNG for printing…"))
+                    .on_hover_text("Draws the flat view at a resolution of your choice, far beyond that of the window.")
+                    .on_disabled_hover_text("Large pictures are drawn of the flat view: switch View to Flat.");
+                if large.clicked() {
+                    ui.close();
+                    self.export_dialog.get_or_insert_default();
+                }
                 ui.separator();
                 if ui.button("Quit").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -204,6 +213,13 @@ impl App {
                 }
                 if let Some(msg) = self.export_result.lock().unwrap().clone() {
                     ui.weak(msg);
+                    ui.separator();
+                }
+                if let Some(job) = &self.export_job {
+                    if ui.small_button("Cancel").clicked() {
+                        job.cancel();
+                    }
+                    ui.label(format!("Exporting the picture: {:.0} %", job.progress() * 100.0));
                     ui.separator();
                 }
                 if let Some(v) = &mut self.video {

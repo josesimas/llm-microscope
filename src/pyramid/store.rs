@@ -174,6 +174,38 @@ impl TileStore {
     }
 
     /// True when computing this tile failed; it will not be retried.
+    /// A tile for a picture made outside the frame loop: computed on the calling thread unless
+    /// it is in memory, and not kept. Zoomed-out levels come from the stored ones of the view,
+    /// which are built first where there are none yet, so this can take long. Only
+    /// contributions, which are never stored, are sampled.
+    pub fn tile_now(&self, key: TileKey) -> Result<Option<Arc<Tile>>> {
+        if let Some(tile) = self.get(key).filter(|t| !t.preview) {
+            return Ok(Some(tile));
+        }
+        let inner = &self.inner;
+        if key.level >= STORED_LEVEL && key.view.mode.epoch().is_none() {
+            loop {
+                if inner.stopping() {
+                    return Ok(None);
+                }
+                let mut s = inner.shared.lock().unwrap();
+                match s.views.get(&key.view) {
+                    Some(ViewState::Building) => {
+                        drop(s);
+                        std::thread::sleep(Duration::from_millis(20));
+                    }
+                    Some(_) => break,
+                    None => {
+                        s.views.insert(key.view, ViewState::Building);
+                        drop(s);
+                        inner.build_view(key.view);
+                    }
+                }
+            }
+        }
+        Ok(inner.compute(key)?.map(Arc::new))
+    }
+
     pub fn failed(&self, key: TileKey) -> bool {
         self.inner.shared.lock().unwrap().failed.contains(&key)
     }
@@ -552,43 +584,50 @@ impl Inner {
                     s = self.wake.wait_timeout(s, Duration::from_millis(500)).unwrap().0;
                 }
             };
-            let result = self.load_or_build(view);
+            self.build_view(view);
             if self.stopping() {
                 return;
             }
-            self.ensure_stats(stats_key(view));
-            let mut s = self.shared.lock().unwrap();
-            match result {
-                Ok(pyramid) => {
-                    // RGB channels share the scalar view's statistics.
-                    if let (Some(p), false) = (&pyramid, view.mode.channel().is_some()) {
-                        let key = stats_key(view);
-                        if let Some(old) = s.stats.get(&key) {
-                            let exact = old.with_exact(p.top, p.first_level, &p.levels);
-                            s.stats.insert(key, Arc::new(exact));
-                            self.stats_version.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    s.views.insert(view, ViewState::Built(pyramid));
-                }
-                Err(e) => {
-                    log::warn!("building the pyramid of tensor {} failed: {e:#}", view.tensor);
-                    s.views.insert(view, ViewState::Failed);
-                }
-            }
-            drop(s);
-            // Drop the sampled tiles of this view so that they are replaced by exact ones.
-            let mut c = self.tiles.lock().unwrap();
-            let stale: Vec<TileKey> =
-                c.lru.iter().filter(|(k, t)| k.view == view && t.preview).map(|(k, _)| *k).collect();
-            for k in stale {
-                if let Some(t) = c.lru.pop(&k) {
-                    c.bytes -= t.bytes();
-                }
-            }
-            drop(c);
-            (self.repaint)();
         }
+    }
+
+    /// Builds or loads the zoom levels of a view that has been marked as being built.
+    fn build_view(&self, view: View) {
+        let result = self.load_or_build(view);
+        if self.stopping() {
+            return;
+        }
+        self.ensure_stats(stats_key(view));
+        let mut s = self.shared.lock().unwrap();
+        match result {
+            Ok(pyramid) => {
+                // RGB channels share the scalar view's statistics.
+                if let (Some(p), false) = (&pyramid, view.mode.channel().is_some()) {
+                    let key = stats_key(view);
+                    if let Some(old) = s.stats.get(&key) {
+                        let exact = old.with_exact(p.top, p.first_level, &p.levels);
+                        s.stats.insert(key, Arc::new(exact));
+                        self.stats_version.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                s.views.insert(view, ViewState::Built(pyramid));
+            }
+            Err(e) => {
+                log::warn!("building the pyramid of tensor {} failed: {e:#}", view.tensor);
+                s.views.insert(view, ViewState::Failed);
+            }
+        }
+        drop(s);
+        // Drop the sampled tiles of this view so that they are replaced by exact ones.
+        let mut c = self.tiles.lock().unwrap();
+        let stale: Vec<TileKey> = c.lru.iter().filter(|(k, t)| k.view == view && t.preview).map(|(k, _)| *k).collect();
+        for k in stale {
+            if let Some(t) = c.lru.pop(&k) {
+                c.bytes -= t.bytes();
+            }
+        }
+        drop(c);
+        (self.repaint)();
     }
 
     /// Picks the next view to build: one that is on screen, else the next tensor in file order.
@@ -848,11 +887,19 @@ mod tests {
             store.get(top).filter(|t| !t.preview)
         });
         assert_eq!(whole.texel(0, 0).n, 200_000);
+        // A tile asked for outside the frame loop is the same one.
+        let now = store.tile_now(top).unwrap().unwrap();
+        assert!(!now.preview && now.texel(0, 0).n == 200_000);
 
         // Wound into a round spiral: the same weights on a disc.
         let rings = crate::pyramid::round::rings_for(200_000) as i64;
         let side = 2 * rings as u32 + 1;
         let disc = View { tensor: ROUND, mode: ViewMode::Scalar, wrap: side };
+        // Nobody has asked for this view yet: its zoom levels are built on the spot.
+        let coarse = TileKey { view: disc, level: STORED_LEVEL, tx: 0, ty: 0 };
+        assert_eq!(store.build_state(disc), BuildState::Pending);
+        assert!(!store.tile_now(coarse).unwrap().unwrap().preview);
+        assert_eq!(store.build_state(disc), BuildState::Built);
         let (geom, _) = store.sorted_geom(disc).unwrap();
         assert_eq!((geom.rows, geom.cols, geom.count), (side as u64, side as u64, 200_000));
         let round = crate::pyramid::round::Round::new(200_000);

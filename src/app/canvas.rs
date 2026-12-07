@@ -42,7 +42,7 @@ impl Background {
     }
 
     /// Colours at the bottom and at the top.
-    fn ends(self) -> (Color32, Color32) {
+    pub(super) fn ends(self) -> (Color32, Color32) {
         match self {
             Background::Dark => (BACKGROUND, BACKGROUND),
             Background::White => (Color32::WHITE, Color32::WHITE),
@@ -70,6 +70,11 @@ impl Background {
             mesh.add_triangle(a, b, c);
         }
         painter.add(egui::Shape::mesh(mesh));
+    }
+
+    /// The colour behind the weights of a tensor.
+    pub(super) fn under_tensors(self) -> Color32 {
+        if self.light() { Color32::from_rgb(214, 217, 223) } else { TENSOR_BACK }
     }
 
     /// Text drawn straight on the background.
@@ -480,7 +485,7 @@ impl Canvas {
         }
 
         // ---- tiles ---------------------------------------------------------------------------
-        let tensor_back = if settings.background.light() { Color32::from_rgb(214, 217, 223) } else { TENSOR_BACK };
+        let tensor_back = settings.background.under_tensors();
         let visible = self.camera.visible(vw, vh);
         let focus = response.hover_pos().unwrap_or(rect.center());
         let mut wanted: Vec<(f32, TileKey)> = Vec::new();

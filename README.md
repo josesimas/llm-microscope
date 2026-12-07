@@ -125,6 +125,21 @@ of them.
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
 `square-inverse` or `round-inverse`.
 
+## Printing
+
+*File → Export view as PNG* saves what the window shows, at the resolution of the window.
+*File → Export large PNG for printing* draws the flat view again at a width of your choice, up
+to 65,000 pixels, of either what the window shows or the whole picture. The window gives the
+size in pixels and the size on paper at 300 dpi, which is also the resolution written into the
+file. Only the weights are drawn, on the background of the view or on a transparent one: names,
+outlines and written values are left out. Zoom levels that are not built yet are built first,
+so the picture is exact rather than sampled; contributions of a prompt, which are never stored,
+are sampled when zoomed out, as on screen. The picture is written strip by strip and needs
+little memory whatever its size.
+
+From the command line: `--export out.png`, with `--export-width 16000`, `--export-whole` and
+`--export-transparent`.
+
 ## The 3D view
 
 *View → 3D columns*, or *3D columns* in the *Display* panel, stands the picture up: every weight

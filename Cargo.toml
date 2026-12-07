@@ -17,6 +17,7 @@ image = { version = "0.25.10", default-features = false, features = ["png"] }
 log = "0.4.35"
 lru = "0.19.2"
 memmap2 = "0.9.12"
+png = "0.18.1"
 rayon = "1.12.0"
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -34,6 +34,10 @@ Usage: llm-microscope [FILE] [options]
   --colormap NAME      grey | bluered | purple | brown | spectral | viridis | inferno | magma |
                        plasma | cividis | turbo | hot | rgb
   --wait-build         with --screenshot: wait until all zoom levels are built
+  --export PNG         save a large picture of the flat view once loaded, then quit
+  --export-width N     with --export: its width in pixels (8000 unless given)
+  --export-whole       with --export: the whole picture, not just what the window shows
+  --export-transparent with --export: leave the background transparent
 ";
 
 fn parse_args() -> Result<app::Options, String> {
@@ -52,6 +56,13 @@ fn parse_args() -> Result<app::Options, String> {
             "--aggregate" => o.aggregate = Some(value("--aggregate")?),
             "--colormap" => o.colormap = Some(value("--colormap")?),
             "--wait-build" => o.wait_build = true,
+            "--export" => o.export = Some(PathBuf::from(value("--export")?)),
+            "--export-width" => {
+                o.export_width =
+                    Some(value("--export-width")?.parse().map_err(|_| "--export-width needs a number".to_string())?)
+            }
+            "--export-whole" => o.export_whole = true,
+            "--export-transparent" => o.export_transparent = true,
             "--prompt" => o.prompt = Some(value("--prompt")?),
             "--new-tokens" => {
                 o.new_tokens =
