@@ -10,7 +10,7 @@ use super::canvas::{Canvas, Explained, FrameInfo, ViewSettings, activation, view
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
-use llm_microscope::pyramid::{ROUND, STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View};
+use llm_microscope::pyramid::{STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, WHOLE};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -612,7 +612,7 @@ impl Scene {
             }
         }
         if response.clicked() {
-            *selected = canvas.hover.as_ref().map(|h| h.tensor).filter(|&t| t < ROUND);
+            *selected = canvas.hover.as_ref().map(|h| h.tensor).filter(|&t| t < WHOLE);
         }
         if response.double_clicked() {
             match canvas.hover.as_ref() {

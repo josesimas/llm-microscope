@@ -643,6 +643,8 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "One rectangle of all weights in order of value, smallest first. The weights are no longer told                  apart by tensor.",
                 "One square of all weights in the order they have in the file, wound into a square spiral: the first weight is in the middle and the others go round it, ring after ring.",
                 "One disc of all weights in the order they have in the file, wound into a round spiral: the first weight is in the middle and the others go round it in rings one weight thick.",
+                "The square spiral from the end of the file backwards: the last weight is in the middle and the first one outermost.",
+                "The round spiral from the end of the file backwards: the last weight is in the middle and the first one at the rim.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
                 ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);

@@ -21,7 +21,8 @@ Usage: llm-microscope [FILE] [options]
   --3d                 show the weights as columns in 3D
   --lines              as --3d, with thin lines side by side instead of columns
   --background NAME    dark | white | sweep
-  --arrangement NAME   logical | physical | sorted | square | round
+  --arrangement NAME   logical | physical | sorted | square | round | square-inverse |
+                       round-inverse
   --explain NAME       open the explanation of a block or tensor, for example blk.12
   --analysis TAB       open the Analysis window: lens | profile | trace | rows | singular | map
   --find TEXT          with --analysis map: the token to look up

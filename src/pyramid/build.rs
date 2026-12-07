@@ -150,6 +150,8 @@ struct Spiral<'a> {
     order: Arc<Order>,
     /// The round spiral, when the weights are not wound into a square one.
     round: Option<Arc<Round>>,
+    /// Start from the end of the file: the last weight is in the middle.
+    back: bool,
     /// Rings around the middle cell.
     rings: i64,
     make: MakeReader<'a>,
@@ -172,6 +174,16 @@ struct Spiral<'a> {
 }
 
 impl<'a> Spiral<'a> {
+    /// The weights at the places `first ..` along the spiral, which all hold one.
+    fn along(&mut self, first: u64, out: &mut [f32]) {
+        if self.back {
+            self.read(self.order.total() - first - out.len() as u64, out);
+            out.reverse();
+        } else {
+            self.read(first, out);
+        }
+    }
+
     /// Weights `start ..` in the order of the file.
     fn read(&mut self, start: u64, out: &mut [f32]) {
         let (mut at, mut done) = (start, 0usize);
@@ -216,7 +228,7 @@ impl<'a> Spiral<'a> {
                     continue;
                 }
                 tmp.resize((piece.len as u64).min(total - piece.first) as usize, 0.0);
-                self.read(piece.first, &mut tmp);
+                self.along(piece.first, &mut tmp);
                 for (&v, &(x, y)) in tmp.iter().zip(here) {
                     let cell = y as usize * len + x as usize;
                     out[cell] = v;
@@ -232,7 +244,7 @@ impl<'a> Spiral<'a> {
                     continue;
                 }
                 tmp.resize(run.len.min(total - run.first) as usize, 0.0);
-                self.read(run.first, &mut tmp);
+                self.along(run.first, &mut tmp);
                 for (j, &v) in tmp.iter().enumerate() {
                     let x = (run.x + j as i64 * run.dx - x0) as usize;
                     let y = (run.y + j as i64 * run.dy - y0) as usize;
@@ -333,10 +345,18 @@ impl<'a> Reader<'a> {
     }
 
     /// A reader of the tensors of `order` wound into a spiral, for a view of
-    /// [`super::tile::SPIRAL`] or, with `round`, of [`super::tile::ROUND`]. `make` opens the
-    /// reader of one tensor; the weights of a tensor it cannot open read as zero.
-    pub fn spiral(order: Arc<Order>, round: Option<Arc<Round>>, view: View, make: MakeReader<'a>) -> Reader<'a> {
+    /// [`super::tile::SPIRAL`] or, with `round`, of [`super::tile::ROUND`]; with `back`, from
+    /// the end of the file. `make` opens the reader of one tensor; the weights of a tensor it
+    /// cannot open read as zero.
+    pub fn spiral(
+        order: Arc<Order>,
+        round: Option<Arc<Round>>,
+        back: bool,
+        view: View,
+        make: MakeReader<'a>,
+    ) -> Reader<'a> {
         let spiral = Spiral {
+            back,
             rings: round.as_ref().map_or(order.rings() as i64, |r| r.rings),
             round,
             seen: Vec::new(),

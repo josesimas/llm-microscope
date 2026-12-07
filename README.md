@@ -93,7 +93,7 @@ almost white.
 
 *Arrangement* in the *Display* panel (or *View → Arrangement*) chooses where the weights are
 placed. Colours, zoom levels, the 3D view, comparing and running a prompt work the same in all
-five.
+of them.
 
 - **Logical** is the default described above: every tensor in its own shape, grouped by block.
 - **Physical** is one rectangle of all weights in the order they have in the file, blocks
@@ -119,8 +119,11 @@ five.
 - **Round spiral** is the same on a disc: the first weight in the middle and the others round
   it in rings one weight thick, anticlockwise from the right, so each tensor is a round band.
   Everything said of the square spiral holds here too.
+- **Square spiral, inverse** and **Round spiral, inverse** wind the file up from its end
+  backwards: the last weight is in the middle and the first one outermost.
 
-From the command line: `--arrangement physical`, `sorted`, `square` or `round`.
+From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
+`square-inverse` or `round-inverse`.
 
 ## The 3D view
 

@@ -2,7 +2,7 @@
 //! occupies a rectangle `cols` wide and `rows` tall.
 
 use crate::pyramid::spiral::Order;
-use crate::pyramid::{ALL, ROUND, SPIRAL};
+use crate::pyramid::{ALL, ROUND, ROUND_BACK, SPIRAL, SPIRAL_BACK, WHOLE};
 use crate::source::Model;
 use serde::{Deserialize, Serialize};
 
@@ -64,7 +64,7 @@ pub struct Layout {
     pub wrap: u32,
     /// The rectangle of all weights in order of value and the width of its rows, when that is
     /// what is laid out, or the square of all weights wound into a spiral and its side. It is
-    /// drawn as the tensor [`ALL`], [`SPIRAL`] or [`ROUND`].
+    /// drawn as the tensor [`ALL`], or as [`SPIRAL`], [`ROUND`] and the like.
     pub all: Option<(Band, u32)>,
 }
 
@@ -82,15 +82,21 @@ pub enum Arrangement {
     Spiral,
     /// One disc of all weights in the order of the file, wound outwards from the middle.
     RoundSpiral,
+    /// As [`Arrangement::Spiral`], from the end of the file: the last weight is in the middle.
+    SpiralBack,
+    /// As [`Arrangement::RoundSpiral`], from the end of the file.
+    RoundSpiralBack,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 5] = [
+    pub const ALL: [Arrangement; 7] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
         Arrangement::Spiral,
         Arrangement::RoundSpiral,
+        Arrangement::SpiralBack,
+        Arrangement::RoundSpiralBack,
     ];
     pub fn label(self) -> &'static str {
         match self {
@@ -99,6 +105,8 @@ impl Arrangement {
             Arrangement::Sorted => "Sorted by value",
             Arrangement::Spiral => "Square spiral",
             Arrangement::RoundSpiral => "Round spiral",
+            Arrangement::SpiralBack => "Square spiral, inverse",
+            Arrangement::RoundSpiralBack => "Round spiral, inverse",
         }
     }
 }
@@ -107,7 +115,7 @@ impl Layout {
     /// The rectangle of a tensor, or of [`ALL`].
     pub fn rect(&self, tensor: u32) -> Option<Rect64> {
         match &self.all {
-            Some((band, _)) if tensor >= ROUND => Some(band.rect),
+            Some((band, _)) if tensor >= WHOLE => Some(band.rect),
             _ => self.rects.get(tensor as usize).copied().flatten(),
         }
     }
@@ -115,7 +123,7 @@ impl Layout {
     /// The bands of a tensor, or of [`ALL`].
     pub fn bands_of(&self, tensor: u32) -> &[Band] {
         match &self.all {
-            Some((band, _)) if tensor >= ROUND => std::slice::from_ref(band),
+            Some((band, _)) if tensor >= WHOLE => std::slice::from_ref(band),
             _ => self.bands.get(tensor as usize).map_or(&[], Vec::as_slice),
         }
     }
@@ -367,15 +375,16 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 all: Some((Band { rect, row0: 0, rows }, width as u32)),
             }
         }
-        Arrangement::Spiral | Arrangement::RoundSpiral => {
+        Arrangement::Spiral | Arrangement::RoundSpiral | Arrangement::SpiralBack | Arrangement::RoundSpiralBack => {
             let order = Order::new(model);
-            let round = arrangement == Arrangement::RoundSpiral;
+            let round = matches!(arrangement, Arrangement::RoundSpiral | Arrangement::RoundSpiralBack);
             let side = if round { 2 * crate::pyramid::round::rings_for(order.total()) + 1 } else { order.side() };
             let side = side.min(u32::MAX as u64);
-            let (label, tensor) = if round {
-                ("all weights, in a round spiral", ROUND)
-            } else {
-                ("all weights, in a square spiral", SPIRAL)
+            let (label, tensor) = match arrangement {
+                Arrangement::Spiral => ("all weights, in a square spiral", SPIRAL),
+                Arrangement::RoundSpiral => ("all weights, in a round spiral", ROUND),
+                Arrangement::SpiralBack => ("all weights, in a square spiral from the end", SPIRAL_BACK),
+                _ => ("all weights, in a round spiral from the end", ROUND_BACK),
             };
             let rect = Rect64 { x: 0.0, y: 0.0, w: side as f64, h: side as f64 };
             Layout {
@@ -433,6 +442,9 @@ mod tests {
         assert_eq!(s.bounds.w, 71.0);
         assert_eq!(s.hit(35.5, 35.5), Some((ROUND, 35, 35)));
         assert!(s.rect(ROUND).is_some() && s.rect(0).is_none());
+        // From the end of the file the squares are the same.
+        assert_eq!(arrange(&model, Arrangement::SpiralBack).hit(32.5, 32.5), Some((SPIRAL_BACK, 32, 32)));
+        assert_eq!(arrange(&model, Arrangement::RoundSpiralBack).hit(35.5, 35.5), Some((ROUND_BACK, 35, 35)));
     }
 
     #[test]

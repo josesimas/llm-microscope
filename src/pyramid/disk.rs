@@ -267,6 +267,8 @@ pub fn sorted_path(model_dir: &Path, view: View, minus: Option<&Path>) -> PathBu
     let what = match view.tensor {
         super::tile::SPIRAL => "spiral",
         super::tile::ROUND => "round",
+        super::tile::SPIRAL_BACK => "spiral back",
+        super::tile::ROUND_BACK => "round back",
         _ => "sorted",
     };
     h.update(format!("{what} {:?} {}", view.mode, view.wrap).as_bytes());

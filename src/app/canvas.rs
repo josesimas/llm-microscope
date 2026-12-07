@@ -9,7 +9,7 @@ use llm_microscope::decode::{DecodeKind, decode_range};
 use llm_microscope::layout::{Arrangement, Rect64};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
 use llm_microscope::pyramid::{
-    ALL, Geom, ROUND, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode,
+    ALL, Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode, WHOLE,
 };
 use llm_microscope::source::{Model, TensorMeta};
 use std::collections::HashMap;
@@ -369,7 +369,7 @@ impl Canvas {
     pub(super) fn hover_at(&self, doc: &Doc, mapping: &Mapping, wx: f64, wy: f64) -> Option<Hover> {
         let (mut t, row, col) = doc.layout.hit(wx, wy)?;
         // On the spiral the position stands for a weight of one of the tensors.
-        let wound = if t >= ROUND && t != ALL {
+        let wound = if t >= WHOLE && t != ALL {
             let Some((tensor, index)) = doc.store.wound_at(t, row, col) else {
                 return Some(Hover {
                     tensor: t,
@@ -469,7 +469,7 @@ impl Canvas {
             self.hover = self.hover_at(doc, mapping, wx, wy);
         }
         if response.clicked() {
-            *selected = self.hover.as_ref().map(|h| h.tensor).filter(|&t| t < ROUND);
+            *selected = self.hover.as_ref().map(|h| h.tensor).filter(|&t| t < WHOLE);
         }
         if response.double_clicked() {
             match self.hover.as_ref() {

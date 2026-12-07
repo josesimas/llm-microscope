@@ -10,7 +10,7 @@ use super::round::Round;
 use super::sorted::Sorted;
 use super::spiral::Order;
 use super::stats::{TensorStats, sample_stats_with};
-use super::tile::{ALL, Geom, ROUND, SPIRAL, STORED_LEVEL, Tile, TileKey, View, ViewMode};
+use super::tile::{ALL, Geom, STORED_LEVEL, Tile, TileKey, View, ViewMode, WHOLE, wound};
 use crate::source::Model;
 use anyhow::{Context, Result};
 use lru::LruCache;
@@ -69,7 +69,7 @@ struct Inner {
     shared: Mutex<Shared>,
     /// All weights in order of value, per whole view mode; `None` while they are being sorted.
     sorted: Mutex<HashMap<ViewMode, Option<Arc<Sorted>>>>,
-    /// The tensors in the order of the file, for views of [`SPIRAL`] and [`ROUND`].
+    /// The tensors in the order of the file, for the views of all weights wound into a spiral.
     spiral: Arc<Order>,
     /// The round spiral that holds them, once it has been asked for.
     round: std::sync::OnceLock<Arc<Round>>,
@@ -232,15 +232,14 @@ impl TileStore {
         }
     }
 
-    /// The geometry of a view of [`ALL`] or [`SPIRAL`], and whether it can be read yet. Starts the sort if
+    /// The geometry of a view of [`ALL`] or of a spiral, and whether it can be read yet. Starts the sort if
     /// nobody has. While the contributions of a new token are being sorted, the geometry is
     /// that of an earlier token, to keep its picture in place.
     pub fn sorted_geom(&self, view: View) -> Option<(Geom, bool)> {
         let order = &self.inner.spiral;
-        match view.tensor {
-            SPIRAL => return Some((Geom::square(order.side(), order.total(), view.mode), true)),
-            ROUND => return Some((Geom::square(self.inner.round().side(), order.total(), view.mode), true)),
-            _ => {}
+        if let Some((round, _)) = wound(view.tensor) {
+            let side = if round { self.inner.round().side() } else { order.side() };
+            return Some((Geom::square(side, order.total(), view.mode), true));
         }
         let key = view.mode.whole();
         let mut map = self.inner.sorted.lock().unwrap();
@@ -262,14 +261,19 @@ impl TileStore {
     }
 
     /// The tensor, and the place in it, of the weight in column `col` of row `row` of a view of
-    /// [`SPIRAL`] or [`ROUND`].
+    /// all weights wound into a spiral.
     pub fn wound_at(&self, tensor: u32, row: u64, col: u64) -> Option<(u32, u64)> {
         let order = &self.inner.spiral;
-        if tensor == SPIRAL {
-            return order.at(row, col);
-        }
-        let round = self.inner.round();
-        order.locate(round.index_of(col as i64 - round.rings, row as i64 - round.rings)?)
+        let (round, back) = wound(tensor)?;
+        let along = if round {
+            let round = self.inner.round();
+            round.index_of(col as i64 - round.rings, row as i64 - round.rings)?
+        } else {
+            let rings = order.rings() as i64;
+            crate::pyramid::spiral::index_of(col as i64 - rings, row as i64 - rings)
+        };
+        let total = order.total();
+        order.locate(if back { total.checked_sub(along + 1)? } else { along })
     }
 
     /// The weight of one rank in a view of [`ALL`].
@@ -293,7 +297,7 @@ impl TileStore {
 
     pub fn progress(&self) -> Progress {
         let wrap = self.inner.wrap.load(Ordering::Relaxed);
-        let ours = |v: &View| v.mode == ViewMode::Scalar && v.wrap == wrap && v.tensor < ROUND;
+        let ours = |v: &View| v.mode == ViewMode::Scalar && v.wrap == wrap && v.tensor < WHOLE;
         let s = self.inner.shared.lock().unwrap();
         let built = s.views.iter().filter(|(v, state)| ours(v) && matches!(state, ViewState::Built(_))).count();
         Progress {
@@ -453,7 +457,7 @@ impl Inner {
     }
 
     fn reader(&self, view: View) -> Result<Reader<'_>> {
-        if view.tensor == SPIRAL || view.tensor == ROUND {
+        if let Some((round, back)) = wound(view.tensor) {
             let mode = view.mode.whole();
             let make = move |tensor: u32| {
                 // As on the canvas: tensors that have no codes show their values.
@@ -461,8 +465,8 @@ impl Inner {
                     && !self.model.tensors[tensor as usize].dtype.is_quantized();
                 self.reader(View { tensor, mode: if plain { ViewMode::Scalar } else { mode }, wrap: 0 })
             };
-            let round = (view.tensor == ROUND).then(|| self.round());
-            return Ok(Reader::spiral(self.spiral.clone(), round, view, Box::new(make)));
+            let round = round.then(|| self.round());
+            return Ok(Reader::spiral(self.spiral.clone(), round, back, view, Box::new(make)));
         }
         if view.tensor == ALL {
             let sorted = self.sorted.lock().unwrap().get(&view.mode.whole()).cloned().flatten();
@@ -513,7 +517,7 @@ impl Inner {
         // A finished build may have stored exact statistics meanwhile; keep those.
         s.stats.entry(key).or_insert_with(|| Arc::new(stats));
         self.stats_version.fetch_add(1, Ordering::Relaxed);
-        if key == (View { tensor: key.tensor, mode: ViewMode::Scalar, wrap: 0 }) && key.tensor < ROUND {
+        if key == (View { tensor: key.tensor, mode: ViewMode::Scalar, wrap: 0 }) && key.tensor < WHOLE {
             self.stats_done.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -614,7 +618,7 @@ impl Inner {
             return Ok(None);
         }
         let cancel = || self.stopping();
-        if view.tensor >= ROUND {
+        if view.tensor >= WHOLE {
             let minus = (view.mode.whole() == ViewMode::Diff).then_some(self.reference_dir.as_path());
             let path = disk::sorted_path(&self.cache_dir, view, minus);
             // The file is from an earlier sort of the same weights, unless it has another size.
@@ -649,6 +653,7 @@ impl Inner {
 mod tests {
     use super::*;
     use crate::pyramid::build::test_util::model_from_f32;
+    use crate::pyramid::tile::{ROUND, ROUND_BACK, SPIRAL, SPIRAL_BACK};
     use std::time::Instant;
 
     fn wait_for<T>(mut f: impl FnMut() -> Option<T>) -> T {
@@ -877,6 +882,22 @@ mod tests {
         });
         assert_eq!(t.texel(cx, cy).n, 0);
         assert_eq!(store.wound_at(ROUND, 0, 0), None);
+
+        // From the end of the file: the last weight is in the middle of both spirals.
+        for (tensor, side) in [(SPIRAL_BACK, 449u32), (ROUND_BACK, side)] {
+            let back = View { tensor, mode: ViewMode::Scalar, wrap: side };
+            let mid = side / 2;
+            let k = TileKey { view: back, level: 0, tx: mid / 256, ty: mid / 256 };
+            let t = wait_for(|| {
+                store.set_wanted(vec![k], vec![]);
+                store.get(k)
+            });
+            assert_eq!(t.texel(mid % 256, mid % 256).mean, values[199_999]);
+            assert_eq!(t.texel(mid % 256 + 1, mid % 256).mean, values[199_998]);
+            assert_eq!(t.texel(mid % 256 + 1, mid % 256 - 1).mean, values[199_997]);
+            assert_eq!(store.wound_at(tensor, mid as u64, mid as u64 + 1), Some((0, 199_998)));
+            assert_eq!(store.wound_at(tensor, 0, 0), None);
+        }
         let top = TileKey { view: disc, level: geom.max_level(), tx: 0, ty: 0 };
         let whole = wait_for(|| {
             store.set_wanted(vec![top], vec![disc]);

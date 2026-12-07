@@ -91,8 +91,27 @@ pub const ALL: u32 = u32::MAX;
 pub const SPIRAL: u32 = u32::MAX - 1;
 
 /// Stands for every weight of the model, wound into a round spiral in the order of the file.
-/// The lowest of the numbers that stand for no single tensor.
 pub const ROUND: u32 = u32::MAX - 2;
+
+/// As [`SPIRAL`] and [`ROUND`], with the last weight of the file in the middle and the first
+/// one outermost.
+pub const SPIRAL_BACK: u32 = u32::MAX - 3;
+pub const ROUND_BACK: u32 = u32::MAX - 4;
+
+/// The lowest of the numbers that stand for no single tensor.
+pub const WHOLE: u32 = ROUND_BACK;
+
+/// For the numbers that stand for all weights wound into a spiral: whether the spiral is
+/// round, and whether it starts from the end of the file.
+pub fn wound(tensor: u32) -> Option<(bool, bool)> {
+    match tensor {
+        SPIRAL => Some((false, false)),
+        ROUND => Some((true, false)),
+        SPIRAL_BACK => Some((false, true)),
+        ROUND_BACK => Some((true, true)),
+        _ => None,
+    }
+}
 
 /// Geometry of a view at level 0.
 #[derive(Clone, Copy, Debug)]
