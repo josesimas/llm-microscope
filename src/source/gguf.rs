@@ -136,6 +136,7 @@ pub fn dtype_from_ggml(id: u32) -> DType {
         34 => DType::TQ1_0,
         35 => DType::TQ2_0,
         39 => DType::MXFP4,
+        40 => DType::NVFP4,
         other => DType::Unsupported(other),
     }
 }

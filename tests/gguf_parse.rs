@@ -161,16 +161,16 @@ fn long_values_are_summarised() {
 
 #[test]
 fn unsupported_types_still_parse() {
-    // Q1_0 and NVFP4 have no decoder (yet); their sizes come from the GGML type table.
+    // Q1_0 and Q2_0 have no decoder (yet); their sizes come from the GGML type table.
+    let nv = vec![3u8; 18 * 4];
     let mx = vec![9u8; 18 * 4];
-    let nv = vec![3u8; 36 * 4];
     let unknown = vec![5u8; 100];
     let f = vec![0u8; 8];
     let bytes = build(
         &[],
         &[
             ("mx", &[2, 256], 41, &mx),
-            ("nv", &[256], 40, &nv),
+            ("nv", &[256], 42, &nv),
             ("mystery", &[10, 10], 999, &unknown),
             ("tail", &[2], 0, &f),
         ],
@@ -180,8 +180,8 @@ fn unsupported_types_still_parse() {
     assert_eq!(t[0].byte_len, 72);
     assert!(!t[0].drawable());
     assert_eq!(t[0].dtype.name(), "Q1_0");
-    assert_eq!(t[1].dtype, DType::Unsupported(40));
-    assert_eq!(t[1].byte_len, 144);
+    assert_eq!(t[1].dtype, DType::Unsupported(42));
+    assert_eq!(t[1].byte_len, 72);
     // Unknown id: sized up to the next tensor (100 bytes padded to 128).
     assert_eq!(t[2].dtype, DType::Unsupported(999));
     assert_eq!(t[2].byte_len, 128);
@@ -212,7 +212,8 @@ fn type_names() {
     assert_eq!(gguf::dtype_from_ggml(23), DType::IQ4_XS);
     assert_eq!(gguf::dtype_from_ggml(35), DType::TQ2_0);
     assert_eq!(gguf::dtype_from_ggml(39), DType::MXFP4);
-    assert_eq!(gguf::dtype_from_ggml(40), DType::Unsupported(40));
+    assert_eq!(gguf::dtype_from_ggml(40), DType::NVFP4);
+    assert_eq!(gguf::dtype_from_ggml(41), DType::Unsupported(41));
 }
 
 /// The block sizes in `DType::block` agree with the GGML table used by the parser.

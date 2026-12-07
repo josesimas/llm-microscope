@@ -224,9 +224,10 @@ been processed, the view is drawn from a sample of its weights and the status ba
 - safetensors: F64, F32, F16, BF16, signed and unsigned integers, BOOL.
 - GGUF v1–v3: the same plain types plus Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, the K-quants (Q2_K to
   Q8_K), the IQ family (IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL, IQ4_XS)
-  the ternary types TQ1_0 and TQ2_0, and MXFP4. Decoders are checked bit for bit against the
-  `gguf` Python package, except MXFP4, which follows llama.cpp's source and is checked by hand.
-  Tensors of any other type (Q1_0 and NVFP4, for example) are drawn as hatched placeholders.
+  the ternary types TQ1_0 and TQ2_0, and MXFP4 and NVFP4. Decoders are checked bit for bit
+  against the `gguf` Python package, except MXFP4 and NVFP4, which follow llama.cpp's source
+  and are checked by hand. Tensors of any other type (Q1_0 and Q2_0, for example) are drawn as
+  hatched placeholders.
 
 Not supported yet: PyTorch pickle files, NumPy, ONNX and legacy GGML (pre-GGUF) files. See `docs/implementation-plan.md`.
 

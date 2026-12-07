@@ -49,6 +49,7 @@ pub fn dequantize_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::Q8_K => deq_q8_k(src, dst),
         DType::IQ4_NL => iq4_nl(src, dst, |d, q| d * KVALUES_IQ4NL[q as usize] as f32),
         DType::MXFP4 => mxfp4(src, dst, |d, q| KVALUES_MXFP4[q as usize] as f32 * d),
+        DType::NVFP4 => nvfp4(src, dst, |d, q| KVALUES_MXFP4[q as usize] as f32 * d),
         DType::IQ4_XS => iq4_xs(src, dst, |dl, q| dl * KVALUES_IQ4NL[q as usize] as f32),
         DType::TQ1_0 => tq1_0(src, dst, |d, q| (q as i16 - 1) as f32 * d),
         DType::TQ2_0 => tq2_0(src, dst, |d, q| (q as i8 - 1) as f32 * d),
@@ -89,6 +90,7 @@ pub fn codes_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::Q8_K => codes_q8_k(src, dst),
         DType::IQ4_NL => iq4_nl(src, dst, |_, q| q as f32),
         DType::MXFP4 => mxfp4(src, dst, |_, q| q as f32),
+        DType::NVFP4 => nvfp4(src, dst, |_, q| q as f32),
         DType::IQ4_XS => iq4_xs(src, dst, |_, q| q as f32),
         DType::TQ1_0 => tq1_0(src, dst, |_, q| q as f32),
         DType::TQ2_0 => tq2_0(src, dst, |_, q| q as f32),
@@ -114,7 +116,7 @@ macro_rules! blocks {
     };
 }
 
-/// The sixteen values an MXFP4 weight can take, doubled: a sign bit over 0, ½, 1, 1½, 2, 3, 4, 6.
+/// The sixteen values an MXFP4 or NVFP4 weight can take, doubled: a sign bit over 0, ½, 1, 1½, 2, 3, 4, 6.
 const KVALUES_MXFP4: [i8; 16] = [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// Half of the power of two an MXFP4 block is scaled by: `2^(e - 128)`.
@@ -131,6 +133,33 @@ fn mxfp4(src: &[u8], dst: &mut [f32], each: impl Fn(f32, u8) -> f32) {
             let q = b[1 + j];
             y[j] = each(d, q & 0x0F);
             y[j + 16] = each(d, q >> 4);
+        }
+    }
+}
+
+/// Half of an NVFP4 scale: an unsigned float of 4 exponent bits (bias 7) and 3 mantissa bits.
+/// The top bit is ignored, and 0 and 0x7F (not a number) both give zero, as in llama.cpp.
+fn nvfp4_scale(x: u8) -> f32 {
+    if x == 0 || x == 0x7F {
+        return 0.0;
+    }
+    let (exp, man) = (((x >> 3) & 0xF) as i32, (x & 7) as f32);
+    let raw = if exp == 0 { man * 2f32.powi(-9) } else { (1.0 + man / 8.0) * 2f32.powi(exp - 7) };
+    raw * 0.5
+}
+
+/// `block_nvfp4 { u8 d[4]; u8 qs[32]; }`: four groups of 16 weights, each with its own scale
+/// and a 4-bit code per weight, the index into [`KVALUES_MXFP4`]. `each(scale, code)` gives
+/// what is stored for a weight.
+fn nvfp4(src: &[u8], dst: &mut [f32], each: impl Fn(f32, u8) -> f32) {
+    for (b, y) in blocks!(src, dst, 36, 64) {
+        for s in 0..4 {
+            let d = nvfp4_scale(b[s]);
+            for j in 0..8 {
+                let q = b[4 + s * 8 + j];
+                y[s * 16 + j] = each(d, q & 0x0F);
+                y[s * 16 + j + 8] = each(d, q >> 4);
+            }
         }
     }
 }
@@ -892,6 +921,26 @@ mod tests {
         assert_eq!((y[0], y[16], y[1], y[17]), (7.0, 15.0, 1.0, 9.0));
         assert_eq!((mxfp4_scale(128), mxfp4_scale(2), mxfp4_scale(1)), (1.0, 2f32.powi(-126), 2f32.powi(-127)));
         assert_eq!(mxfp4_scale(0), 2f32.powi(-128));
+    }
+
+    #[test]
+    fn nvfp4_by_hand() {
+        let mut b = vec![0u8; 36];
+        b[0] = 0x38; // group 0: 1 × 2^0, halved
+        b[1] = 0x44; // group 1: 1.5 × 2^1, halved
+        b[3] = 0x03; // group 3: 3 × 2^-9, halved
+        b[4] = 0xF7; // weight 0: code 7 -> 12; weight 8: code 15 -> -12
+        b[4 + 8] = 0x21; // weight 16: code 1 -> 1; weight 24: code 2 -> 2
+        b[4 + 24 + 7] = 0x90; // weight 55: code 0; weight 63: code 9 -> -1
+        let mut y = [0f32; 64];
+        dequantize_blocks(DType::NVFP4, &b, &mut y);
+        assert_eq!((y[0], y[8], y[1]), (6.0, -6.0, 0.0));
+        assert_eq!((y[16], y[24]), (1.5, 3.0));
+        assert_eq!((y[55], y[63]), (0.0, -1.5 / 512.0));
+        codes_blocks(DType::NVFP4, &b, &mut y);
+        assert_eq!((y[0], y[8], y[16], y[24], y[63]), (7.0, 15.0, 1.0, 2.0, 9.0));
+        // Zero and not-a-number scales give zero; the largest is 1.75 × 2^8, halved.
+        assert_eq!((nvfp4_scale(0), nvfp4_scale(0x7F), nvfp4_scale(0x7E)), (0.0, 0.0, 224.0));
     }
 
     #[test]
