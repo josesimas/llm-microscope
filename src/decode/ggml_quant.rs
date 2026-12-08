@@ -53,6 +53,7 @@ pub fn dequantize_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::IQ4_XS => iq4_xs(src, dst, |dl, q| dl * KVALUES_IQ4NL[q as usize] as f32),
         DType::TQ1_0 => tq1_0(src, dst, |d, q| (q as i16 - 1) as f32 * d),
         DType::TQ2_0 => tq2_0(src, dst, |d, q| (q as i8 - 1) as f32 * d),
+        DType::Q1_0 => q1_0(src, dst, |d, bit| if bit { d } else { -d }),
         DType::IQ2_XXS => iq2_xxs(src, dst, signed_grid_value),
         DType::IQ2_XS => iq2_xs(src, dst, signed_grid_value),
         DType::IQ2_S => iq2_s(src, dst, signed_grid_value),
@@ -70,7 +71,8 @@ pub fn dequantize_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
 /// reconstructed value.
 ///
 /// IQ4_NL / IQ4_XS codes are the stored 4-bit indices (0..=15) into the non-linear value table;
-/// TQ1_0 / TQ2_0 codes are the stored ternary / 2-bit digits. The grid i-quants (`IQ2_*`,
+/// TQ1_0 / TQ2_0 codes are the stored ternary / 2-bit digits, and the Q1_0 code is the stored
+/// bit. The grid i-quants (`IQ2_*`,
 /// `IQ3_*`, `IQ1_*`) store no integer per weight: each group of 4 or 8 weights shares one index
 /// into a table of grid points. For those the code is the weight's grid value with its sign
 /// applied, before any block scale (and, for `IQ1_*`, before the ±1/8 grid shift).
@@ -94,6 +96,7 @@ pub fn codes_blocks(dtype: DType, src: &[u8], dst: &mut [f32]) {
         DType::IQ4_XS => iq4_xs(src, dst, |_, q| q as f32),
         DType::TQ1_0 => tq1_0(src, dst, |_, q| q as f32),
         DType::TQ2_0 => tq2_0(src, dst, |_, q| q as f32),
+        DType::Q1_0 => q1_0(src, dst, |_, bit| bit as u8 as f32),
         DType::IQ2_XXS => iq2_xxs(src, dst, signed_grid_code),
         DType::IQ2_XS => iq2_xs(src, dst, signed_grid_code),
         DType::IQ2_S => iq2_s(src, dst, signed_grid_code),
@@ -691,6 +694,21 @@ fn tq2_0(src: &[u8], dst: &mut [f32], emit: impl Fn(f32, u8) -> f32) {
     }
 }
 
+/// `block_q1_0 { f16 d; u8 qs[16]; }`: one bit per weight, lowest bit of each byte first.
+/// `emit(d, bit)`.
+///
+/// Q1_0 code: the stored bit, 0 or 1. `value = d` when it is set and `-d` when it is clear, so
+/// a weight is never zero; `d` is the mean magnitude of the block's 128 weights.
+#[inline(always)]
+fn q1_0(src: &[u8], dst: &mut [f32], emit: impl Fn(f32, bool) -> f32) {
+    for (b, y) in blocks!(src, dst, 18, 128) {
+        let d = f16_le(b[0], b[1]);
+        for (j, out) in y.iter_mut().enumerate() {
+            *out = emit(d, (b[2 + j / 8] >> (j % 8)) & 1 == 1);
+        }
+    }
+}
+
 /// `block_iq2_xxs { f16 d; u16 qs[32]; }`. Each 32-weight sub-block is two u32: four 8-bit
 /// indices into `iq2xxs_grid` (8 weights each), then four 7-bit `ksigns_iq2xs` indices and a
 /// 4-bit scale. `emit(db, grid byte, negative)` with `db = d * (0.5 + scale) * 0.25`.
@@ -974,7 +992,7 @@ mod tests {
 
         // Every block type, with a ragged source and destination in both directions.
         use DType::*;
-        for dtype in [IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M] {
+        for dtype in [Q1_0, IQ4_NL, IQ4_XS, TQ1_0, TQ2_0, IQ3_XXS, IQ3_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S, IQ1_M] {
             let (bw, bb) = dtype.block().unwrap();
             let (bw, bb) = (bw as usize, bb as usize);
             for (src_len, dst_len) in [(bb * 2 + 3, bw + 5), (bb - 1, bw), (bb, bw * 3 - 1), (0, bw)] {
@@ -1010,5 +1028,26 @@ mod tests {
         assert_eq!([y[0], y[32], y[64], y[96], y[128]], [2.0, -2.0, 0.0, 2.0, 0.0]);
         // A zero byte is all-zero trits, i.e. -d.
         assert_eq!(y[1], -2.0);
+    }
+
+    #[test]
+    fn q1_0_by_hand() {
+        // Two blocks. The first has scale 0.75 and bits 0, 3 and 127 set; the second has scale
+        // 2 and only bit 8 (the lowest bit of its second byte) set.
+        let mut b = vec![0u8; 36];
+        b[0..2].copy_from_slice(&f16::from_f32(0.75).to_le_bytes());
+        b[2] = 0b0000_1001;
+        b[17] = 0x80;
+        b[18..20].copy_from_slice(&f16::from_f32(2.0).to_le_bytes());
+        b[21] = 1;
+        let mut y = [0f32; 256];
+        dequantize_blocks(DType::Q1_0, &b, &mut y);
+        assert_eq!([y[0], y[1], y[2], y[3], y[4]], [0.75, -0.75, -0.75, 0.75, -0.75]);
+        assert_eq!((y[126], y[127]), (-0.75, 0.75));
+        assert_eq!((y[128 + 7], y[128 + 8], y[128 + 9]), (-2.0, 2.0, -2.0));
+        assert_eq!(y.iter().filter(|&&v| v > 0.0).count(), 4);
+        codes_blocks(DType::Q1_0, &b, &mut y);
+        assert_eq!((y[0], y[1], y[3], y[127], y[136]), (1.0, 0.0, 1.0, 1.0, 1.0));
+        assert_eq!(y.iter().sum::<f32>(), 4.0);
     }
 }

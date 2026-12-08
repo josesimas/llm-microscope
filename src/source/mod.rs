@@ -50,6 +50,7 @@ pub enum DType {
     IQ2_S,
     IQ1_S,
     IQ1_M,
+    Q1_0,
     /// A GGML type this program cannot decode. Holds the raw GGML type id.
     Unsupported(u32),
 }
@@ -88,6 +89,7 @@ impl DType {
             IQ2_S => (256, 82),
             IQ1_S => (256, 50),
             IQ1_M => (256, 56),
+            Q1_0 => (128, 18),
             Unsupported(_) => return None,
         })
     }
