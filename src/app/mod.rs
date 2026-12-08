@@ -181,6 +181,11 @@ impl Doc {
                 "Every tensor of the model in the order of the file, as in the physical arrangement, on one ribbon                  that is coiled around a cylinder like a spring. The rectangle of all tensors is cut into bands, and                  each band follows the one above it along the ribbon, so the first weight of the file is at the top                  and the last at the foot. Through the space between the turns the inside of the far side is seen,                  a little darker. Spacing sets how far apart the turns are. Point at a weight to see which tensor                  it belongs to."
                     .to_string(),
             ),
+            Arrangement::Sphere => (
+                "All tensors, on a sphere".to_string(),
+                "Every tensor of the model in the order of the file, as in the physical arrangement, wrapped around                  a sphere. The width of the rectangle of all tensors goes once around it and its rows go from pole                  to pole, so the first weight of the file is at the top pole, the last at the bottom one, and every                  tensor is a band around the sphere. Every weight has the same share of the surface: towards the                  poles the weights get narrower and taller. Point at a weight to see which tensor it belongs to."
+                    .to_string(),
+            ),
             // The disc of a group is explained as the group it is made of.
             Arrangement::BlockSpirals => {
                 let (title, text) = llm_microscope::explain::explain(&self.model, self.logical.groups.get(index)?);
@@ -855,6 +860,7 @@ impl App {
             let what = match &doc.layout {
                 l if l.stacked() => "stacked tensors have",
                 l if l.coil.is_some() => "a helix has",
+                l if l.sphere.is_some() => "a sphere has",
                 _ => "a spiral in 3D has",
             };
             let mut message = format!("{what} no flat view to export");

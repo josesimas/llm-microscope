@@ -80,6 +80,61 @@ pub struct Layout {
     /// How the rectangle of all tensors is cut into a ribbon and coiled, where that is what is
     /// drawn. `None` in every other arrangement.
     pub coil: Option<Coil>,
+    /// How the rectangle of all tensors is wrapped around a sphere, where that is what is
+    /// drawn. `None` in every other arrangement.
+    pub sphere: Option<Sphere>,
+}
+
+/// The rectangle of all weights wrapped around a sphere: its width goes once around, and its
+/// rows go from the top pole down to the bottom one. A row is a ring at one height, and equal
+/// steps down the rectangle are equal steps down the axis, which gives every weight the same
+/// share of the surface: one unit of area, as in the rectangle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Sphere {
+    /// The width of the rectangle: what goes once around.
+    pub width: f64,
+    /// The rows of the rectangle: what goes from pole to pole.
+    pub rows: f64,
+    pub radius: f64,
+}
+
+impl Sphere {
+    /// The sphere of a rectangle of `rows` rows of `width` weights.
+    fn new(width: u64, rows: u64) -> Self {
+        let (width, rows) = (width.max(1) as f64, rows.max(1) as f64);
+        Sphere { width, rows, radius: (width * rows / (4.0 * std::f64::consts::PI)).sqrt() }
+    }
+
+    /// How far around the sphere a column of the rectangle is, as an angle from where the
+    /// rectangle starts.
+    pub fn around(&self, x: f64) -> f64 {
+        std::f64::consts::TAU * x / self.width
+    }
+
+    /// How far down the axis a row of the rectangle is: 0 at the top pole, 1 at the bottom.
+    pub fn down(&self, y: f64) -> f64 {
+        (y / self.rows).clamp(0.0, 1.0)
+    }
+
+    /// Where a point of the rectangle is, from the middle of the sphere: across, up and
+    /// towards the side where the rectangle starts. From there it goes round towards the first.
+    pub fn at(&self, x: f64, y: f64) -> [f64; 3] {
+        let (angle, down) = (self.around(x), self.down(y));
+        // Worked out from both poles, so that it is exact close to either.
+        let out = 2.0 * (down * (1.0 - down)).sqrt();
+        [self.radius * out * angle.sin(), self.radius * (1.0 - 2.0 * down), self.radius * out * angle.cos()]
+    }
+
+    /// The point of the rectangle that lies in the direction of `point` from the middle of the
+    /// sphere.
+    pub fn flat(&self, point: [f64; 3]) -> (f64, f64) {
+        let far = point.iter().map(|p| p * p).sum::<f64>().sqrt().max(1e-300);
+        let turn = point[0].atan2(point[2]).rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+        let down = (1.0 - point[1] / far) / 2.0;
+        // Never beyond the last column or the last row.
+        let inside = |part: f64, of: f64| (part * of).clamp(0.0, of.next_down());
+        (inside(turn, self.width), inside(down, self.rows))
+    }
 }
 
 /// Turns a coil is given, more or less.
@@ -275,12 +330,15 @@ pub enum Arrangement {
     /// As [`Arrangement::Physical`], cut into a ribbon that is coiled around a cylinder: a
     /// helix that starts at the top and winds downwards. Only drawn in 3D.
     Coil,
+    /// As [`Arrangement::Physical`], wrapped around a sphere: the first weight of the file is at
+    /// the top pole and the last at the bottom one. Only drawn in 3D.
+    Sphere,
     /// The groups of the logical arrangement, the weights of each wound into a round spiral.
     BlockSpirals,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 12] = [
+    pub const ALL: [Arrangement; 13] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -292,6 +350,7 @@ impl Arrangement {
         Arrangement::SpiralHelix,
         Arrangement::RoundHelix,
         Arrangement::Coil,
+        Arrangement::Sphere,
         Arrangement::BlockSpirals,
     ];
 
@@ -309,6 +368,7 @@ impl Arrangement {
             "square-3d" => Arrangement::SpiralHelix,
             "round-3d" => Arrangement::RoundHelix,
             "helix" => Arrangement::Coil,
+            "sphere" => Arrangement::Sphere,
             "block-spirals" => Arrangement::BlockSpirals,
             _ => return None,
         })
@@ -316,7 +376,14 @@ impl Arrangement {
 
     /// Whether the arrangement has no flat view and is always drawn in 3D.
     pub fn only_3d(self) -> bool {
-        matches!(self, Arrangement::Stacked | Arrangement::SpiralHelix | Arrangement::RoundHelix | Arrangement::Coil)
+        matches!(
+            self,
+            Arrangement::Stacked
+                | Arrangement::SpiralHelix
+                | Arrangement::RoundHelix
+                | Arrangement::Coil
+                | Arrangement::Sphere
+        )
     }
 
     pub fn label(self) -> &'static str {
@@ -332,6 +399,7 @@ impl Arrangement {
             Arrangement::SpiralHelix => "Square spiral (3D)",
             Arrangement::RoundHelix => "Round spiral (3D)",
             Arrangement::Coil => "Helix (3D)",
+            Arrangement::Sphere => "Sphere (3D)",
             Arrangement::BlockSpirals => "Round spiral per block",
         }
     }
@@ -372,7 +440,7 @@ impl Layout {
 
     /// Whether the arrangement has no flat view: it is only drawn in 3D.
     pub fn only_3d(&self) -> bool {
-        self.stacked() || self.helix.is_some() || self.coil.is_some()
+        self.stacked() || self.helix.is_some() || self.coil.is_some() || self.sphere.is_some()
     }
 
     /// How high a tensor floats; 0 where the tensors are not stacked.
@@ -746,7 +814,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
         Arrangement::Logical => layout(model),
         Arrangement::Stacked => stacked(model),
         Arrangement::BlockSpirals => block_spirals(model),
-        Arrangement::Physical | Arrangement::Coil => {
+        Arrangement::Physical | Arrangement::Coil | Arrangement::Sphere => {
             // In the order of the file. Every tensor starts a new row, so the last row of
             // each is only partly filled.
             let mut order: Vec<u32> = (0..n as u32).filter(|&t| model.tensors[t as usize].count > 0).collect();
@@ -774,6 +842,11 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 }
                 out.coil = Some(coil);
                 label = "all tensors, in a helix";
+            }
+            if arrangement == Arrangement::Sphere {
+                // The same rectangle and the same tiles again: only where they are drawn differs.
+                out.sphere = Some(Sphere::new(width, y));
+                label = "all tensors, on a sphere";
             }
             out.groups = vec![Group { label: label.into(), tensors: order, rect: out.bounds }];
             out
@@ -1050,6 +1123,76 @@ mod tests {
     }
 
     #[test]
+    fn a_sphere_is_the_rectangle_of_all_tensors_wrapped_around_it() {
+        let model =
+            model(&[("a.weight", [300, 100]), ("a.bias", [1, 100]), ("b.weight", [500, 100]), ("b.bias", [1, 7])]);
+        let (flat, round) = (arrange(&model, Arrangement::Physical), arrange(&model, Arrangement::Sphere));
+        let sphere = round.sphere.unwrap();
+        // The same rectangle of the same tensors at the same width, so the same tiles, uncut.
+        assert_eq!((round.wrap, round.bounds, &round.rects), (flat.wrap, flat.bounds, &flat.rects));
+        assert_eq!((&round.bands, &round.groups[0].tensors), (&flat.bands, &flat.groups[0].tensors));
+        assert_eq!(round.groups[0].label, "all tensors, on a sphere");
+        assert!(round.only_3d() && !round.stacked() && round.helix.is_none() && round.coil.is_none());
+        assert!(flat.sphere.is_none() && arrange(&model, Arrangement::Coil).sphere.is_none());
+        assert_eq!((sphere.width, sphere.rows), (flat.bounds.w, flat.bounds.h));
+        // As much surface as the rectangle has area: one unit for every weight.
+        let surface = 4.0 * std::f64::consts::PI * sphere.radius * sphere.radius;
+        assert!((surface - flat.bounds.w * flat.bounds.h).abs() < 1e-6 * surface);
+        // Pointing at the sphere finds the same weights as in the flat arrangement.
+        for (x, y) in [(0.5, 0.5), (17.5, 40.5), (3.5, flat.bounds.h - 0.5), (flat.bounds.w - 0.5, 200.5)] {
+            let back = sphere.flat(sphere.at(x, y));
+            assert_eq!(round.hit(back.0, back.1), flat.hit(x, y), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn a_place_on_the_sphere_is_a_place_in_the_rectangle() {
+        let sphere = Sphere::new(600, 400);
+        let r = sphere.radius;
+        let near = |a: [f64; 3], b: [f64; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-9 * r);
+        // The first row is the top pole and the end of the last one the bottom pole; halfway
+        // down is the equator, which the rectangle goes round once, a quarter at a time.
+        assert!(near(sphere.at(123.0, 0.0), [0.0, r, 0.0]) && near(sphere.at(7.0, 400.0), [0.0, -r, 0.0]));
+        assert!(near(sphere.at(0.0, 200.0), [0.0, 0.0, r]) && near(sphere.at(150.0, 200.0), [r, 0.0, 0.0]));
+        assert!(near(sphere.at(300.0, 200.0), [0.0, 0.0, -r]) && near(sphere.at(600.0, 200.0), sphere.at(0.0, 200.0)));
+        // Equal steps down the rectangle are equal steps down the axis.
+        assert!(
+            (sphere.at(40.0, 100.0)[1] - r / 2.0).abs() < 1e-9 && (sphere.at(40.0, 300.0)[1] + r / 2.0).abs() < 1e-9
+        );
+        // There and back, also from further out than the surface or from inside it.
+        for (x, y) in [(0.25, 0.5), (12.25, 7.5), (599.5, 399.5), (300.0, 200.0), (1.0, 399.99), (450.5, 0.01)] {
+            let at = sphere.at(x, y);
+            assert!((at.iter().map(|p| p * p).sum::<f64>().sqrt() - r).abs() < 1e-9 * r);
+            for scale in [1.0, 0.3, 2.5] {
+                let back = sphere.flat(at.map(|p| p * scale));
+                assert!((back.0 - x).abs() < 1e-6 && (back.1 - y).abs() < 1e-6, "{back:?}");
+            }
+        }
+        // The poles and the seam are still inside the rectangle.
+        for point in [[0.0, r, 0.0], [0.0, -r, 0.0], [-1e-12, 0.0, r], [0.0, 0.0, 0.0]] {
+            let (x, y) = sphere.flat(point);
+            assert!((0.0..600.0).contains(&x) && (0.0..400.0).contains(&y), "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn every_weight_has_the_same_share_of_a_sphere() {
+        let sphere = Sphere::new(900, 500);
+        // The area of the patch of one weight, from the two edges that meet at its corner.
+        let patch = |x: f64, y: f64| {
+            let e = 1e-3;
+            let (o, a, b) = (sphere.at(x, y), sphere.at(x + e, y), sphere.at(x, y + e));
+            let (u, v): ([f64; 3], [f64; 3]) =
+                (std::array::from_fn(|i| a[i] - o[i]), std::array::from_fn(|i| b[i] - o[i]));
+            let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            c.iter().map(|p| p * p).sum::<f64>().sqrt() / (e * e)
+        };
+        for (x, y) in [(0.0, 250.0), (400.0, 250.0), (10.0, 20.0), (899.0, 480.0), (333.0, 3.0), (600.0, 497.0)] {
+            assert!((patch(x, y) - 1.0).abs() < 1e-3, "{x} {y}: {}", patch(x, y));
+        }
+    }
+
+    #[test]
     fn arrangements_have_names() {
         let names = [
             "logical",
@@ -1063,18 +1206,26 @@ mod tests {
             "square-3d",
             "round-3d",
             "helix",
+            "sphere",
             "block-spirals",
         ];
         let found: Vec<Arrangement> = names.iter().filter_map(|n| Arrangement::named(n)).collect();
         assert_eq!(found, Arrangement::ALL);
         assert_eq!((Arrangement::named("spiral"), Arrangement::named("coil")), (Some(Arrangement::Spiral), None));
         assert_eq!(Arrangement::Coil.label(), "Helix (3D)");
+        assert_eq!((Arrangement::Sphere.label(), Arrangement::named("ball")), ("Sphere (3D)", None));
         assert_eq!(Arrangement::SpiralHelix.label(), "Square spiral (3D)");
         assert_eq!(Arrangement::RoundHelix.label(), "Round spiral (3D)");
         let only_3d: Vec<Arrangement> = Arrangement::ALL.into_iter().filter(|a| a.only_3d()).collect();
         assert_eq!(
             only_3d,
-            [Arrangement::Stacked, Arrangement::SpiralHelix, Arrangement::RoundHelix, Arrangement::Coil]
+            [
+                Arrangement::Stacked,
+                Arrangement::SpiralHelix,
+                Arrangement::RoundHelix,
+                Arrangement::Coil,
+                Arrangement::Sphere
+            ]
         );
         let mut labels: Vec<&str> = Arrangement::ALL.iter().map(|a| a.label()).collect();
         labels.sort_unstable();

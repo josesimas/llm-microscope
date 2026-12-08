@@ -146,6 +146,15 @@ of them.
   how far apart the turns are. Dragging turns the helix around its axis, right-drag or
   Shift-drag moves around it and up and down, pointing and clicking work as in the physical
   arrangement, and double-clicking the background shows all of it again.
+- **Sphere (3D)** is the physical arrangement wrapped around a sphere, like a map around a
+  globe. The width of the rectangle of all tensors goes once around it and its rows go from
+  pole to pole, so the first weight of the file is at the top pole, the last at the bottom
+  one, and every tensor is a band around the sphere. Every weight has the same share of the
+  surface, so towards the poles the weights get narrower and taller. It is only drawn in the
+  3D view, from the same data as the physical arrangement, and *Spacing* has nothing to set
+  here. Dragging turns the sphere about its middle, far enough to look at either pole,
+  zooming goes up to its surface, pointing and clicking work as in the physical arrangement,
+  and double-clicking the background shows all of it again.
 - **Round spiral per block** keeps the groups of the logical arrangement, but draws each as
   one disc: all the weights of a block in the order of the file, wound into a round spiral
   from the middle, so each tensor is a ring of its block. The discs follow each other in rows,
@@ -153,7 +162,7 @@ of them.
   and clicking work as on the other spirals, and the name of a disc explains its block.
 
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
-`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d`, `helix` or
+`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d`, `helix`, `sphere` or
 `block-spirals`.
 
 ## Printing
