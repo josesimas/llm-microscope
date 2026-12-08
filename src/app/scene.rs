@@ -9,6 +9,7 @@ use super::Doc;
 use super::canvas::{Canvas, Explained, FrameInfo, ViewSettings, activation, views_for};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
+use llm_microscope::layout::Helix;
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
 use llm_microscope::pyramid::{STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, WHOLE};
 use std::collections::HashMap;
@@ -36,13 +37,18 @@ struct Globals {
     // x: world height of a column of height 1. w: 1 when columns are drawn as lines, and then
     // y, z: the direction on the ground that runs across the screen.
     params: vec4<f32>,
+    // Where the weights are a spiral that climbs. x: how far one turn of it descends.
+    // y: 0 for no such spiral, 1 for a square one, 2 for a round one.
+    helix: vec4<f32>,
 };
 struct TileInfo {
     // Corner of the tile relative to the point the camera looks at.
     origin: vec2<f32>,
     // Size of one column on the ground.
     cell: vec2<f32>,
-    // x: how high the ground of the tile floats above the point the camera looks at.
+    // x: how high the ground of the tile floats above the point the camera looks at; for a
+    // spiral that climbs, how high its middle does. z, w: the corner of the tile relative to
+    // the middle of such a spiral.
     lift: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -53,6 +59,45 @@ struct Out {
     @location(0) colour: vec3<f32>,
 };
 
+// How many turns a spiral has made from its middle where it passes a point, given relative to
+// the middle. The same as `Helix::turns` of the layout.
+fn turns(at: vec2<f32>) -> f32 {
+    if globals.helix.y > 1.5 {
+        let far = length(at);
+        if far < 1e-6 {
+            return 0.0;
+        }
+        return far + fract(atan2(-at.y, at.x) / 6.2831853);
+    }
+    let k = max(abs(at.x), abs(at.y));
+    if k <= 0.0 {
+        return 0.0;
+    }
+    var along = 6.0 * k + (at.x + k);
+    if at.x == k && at.y < k {
+        along = k - at.y;
+    } else if at.y == -k {
+        along = 2.0 * k + (k - at.x);
+    } else if at.x == -k {
+        along = 4.0 * k + (at.y + k);
+    }
+    return k + along / (8.0 * k);
+}
+
+// How brightly the side of a climbing spiral that a point lies on is lit, so that the sides of
+// the pyramid and the roundness of the cone can be told.
+fn facing(at: vec2<f32>) -> f32 {
+    var out = vec2<f32>(0.0, 0.0);
+    if globals.helix.y > 1.5 {
+        out = at / max(length(at), 1e-6);
+    } else if abs(at.x) > abs(at.y) {
+        out.x = sign(at.x);
+    } else {
+        out.y = sign(at.y);
+    }
+    return 0.86 + 0.14 * dot(out, vec2<f32>(-0.5, 0.866));
+}
+
 @vertex
 fn vs(
     @location(0) corner: vec3<f32>,
@@ -61,12 +106,23 @@ fn vs(
     @location(3) height: f32,
     @location(4) colour: vec4<f32>,
 ) -> Out {
+    let line = globals.params.w > 0.5;
+    var ground = tile.lift.x;
+    var lit = 1.0;
+    if globals.helix.y > 0.5 {
+        // Every corner stands on the spiral where it is, so that the columns join into one
+        // slope; a line stands on it with its middle.
+        let on = select(corner.xz, vec2<f32>(0.5, 0.5), line);
+        let at = tile.lift.zw + (cell + on) * tile.cell;
+        ground -= turns(at) * globals.helix.x;
+        lit = facing(at);
+    }
     var p = vec3<f32>(
         tile.origin.x + (cell.x + corner.x) * tile.cell.x,
-        tile.lift.x + corner.y * height * globals.params.x,
+        ground + corner.y * height * globals.params.x,
         tile.origin.y + (cell.y + corner.z) * tile.cell.y,
     );
-    if globals.params.w > 0.5 {
+    if line {
         // A line: an upright strip that faces the camera, as wide as its cell.
         let across = (corner.x - 0.5) * max(tile.cell.x, tile.cell.y);
         p.x = tile.origin.x + (cell.x + 0.5) * tile.cell.x + across * globals.params.y;
@@ -76,7 +132,7 @@ fn vs(
     // They also darken towards the ground, which separates neighbours of one colour.
     let from_ground = select(corner.y, 1.0 - corner.y, height < 0.0);
     let side = (0.88 * abs(normal.x) + 0.74 * abs(normal.z)) * (0.78 + 0.22 * from_ground);
-    let shade = abs(normal.y) + side;
+    let shade = (abs(normal.y) + side) * lit;
     var out: Out;
     out.position = globals.view_proj * vec4<f32>(p, 1.0);
     out.colour = pow(colour.rgb * shade, vec3<f32>(2.2));
@@ -102,6 +158,7 @@ struct Instance {
 struct Globals {
     view_proj: [f32; 16],
     params: [f32; 4],
+    helix: [f32; 4],
 }
 
 /// One box from (0, 0, 0) to (1, 1, 1): position and normal of the four corners of each face.
@@ -217,12 +274,87 @@ impl Eye {
     /// screen position given as −1 … 1 across and up the view, and how far along the line of
     /// sight it is. `None` when the plane is not in front of the camera there.
     fn plane(&self, x: f32, y: f32, aspect: f32, height: f32) -> Option<(f32, f32, f32)> {
-        let t = (FOV / 2.0).tan();
-        let d: Vec<f32> =
-            (0..3).map(|i| self.forward[i] + self.right[i] * x * t * aspect + self.up[i] * y * t).collect();
+        let d = self.sight(x, y, aspect);
         let s = (height - self.position[1]) / d[1];
         (s.is_finite() && s > 0.0).then(|| (self.position[0] + d[0] * s, self.position[2] + d[2] * s, s))
     }
+
+    /// The direction of the line of sight through a screen position given as −1 … 1 across and
+    /// up the view. Its length is 1 along the direction the camera looks in.
+    fn sight(&self, x: f32, y: f32, aspect: f32) -> [f32; 3] {
+        let t = (FOV / 2.0).tan();
+        std::array::from_fn(|i| self.forward[i] + self.right[i] * x * t * aspect + self.up[i] * y * t)
+    }
+}
+
+/// The height above its rim of a spiral that climbs, at a point of the layout: its own height
+/// stretched by `spacing`, and level ground beyond the rim.
+fn helix_ground(helix: &Helix, spacing: f64, x: f64, y: f64) -> f64 {
+    helix.height(x, y).clamp(0.0, helix.top()) * spacing
+}
+
+/// Steps along a line of sight in which the place where it meets a spiral is looked for.
+const SIGHT_STEPS: usize = 512;
+
+/// The point of the layout where a line of sight first meets a spiral that climbs. The line
+/// starts at `from` and runs along `along`; both are given as a place in the layout, the
+/// height above the rim of the spiral, and the other coordinate of the layout.
+fn helix_hit(helix: &Helix, spacing: f64, from: [f64; 3], along: [f64; 3]) -> Option<(f64, f64)> {
+    // The part of the line that lies between the rim and the top, over the square of the spiral.
+    let reach = helix.rings + 1.0;
+    let slabs = [
+        (from[0], along[0], helix.cx - reach, helix.cx + reach),
+        (from[1], along[1], 0.0, helix.top() * spacing),
+        (from[2], along[2], helix.cy - reach, helix.cy + reach),
+    ];
+    let (mut near, mut far) = (0.0f64, f64::INFINITY);
+    for (at, step, low, high) in slabs {
+        if step.abs() < 1e-12 {
+            if at < low || at > high {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((low - at) / step, (high - at) / step);
+        near = near.max(a.min(b));
+        far = far.min(a.max(b));
+    }
+    if !far.is_finite() || near >= far {
+        return None;
+    }
+    let point = |s: f64| (from[0] + along[0] * s, from[1] + along[1] * s, from[2] + along[2] * s);
+    // How far the line is above the spiral, where there is spiral below it.
+    let above = |s: f64| {
+        let (x, up, y) = point(s);
+        helix.covers(x, y).then(|| up - helix_ground(helix, spacing, x, y))
+    };
+    let mut last: Option<(f64, f64)> = None;
+    for i in 0..=SIGHT_STEPS {
+        let s = near + (far - near) * i as f64 / SIGHT_STEPS as f64;
+        let Some(over) = above(s) else {
+            last = None;
+            continue;
+        };
+        if let Some((before, was)) = last
+            && (was > 0.0) != (over > 0.0)
+        {
+            // Between these two steps the line goes through the surface: halve down to where.
+            let (mut a, mut b) = (before, s);
+            for _ in 0..40 {
+                let mid = (a + b) / 2.0;
+                match above(mid) {
+                    Some(m) if (m > 0.0) == (was > 0.0) => a = mid,
+                    _ => b = mid,
+                }
+            }
+            let (x, _, y) = point(b);
+            return Some((x, y));
+        }
+        last = Some((s, over));
+    }
+    // A line that enters from the side comes in under the surface at the rim; one that ends
+    // on the surface at the very last step is taken to meet it there.
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -282,7 +414,8 @@ pub struct Scene {
     /// Turn around the vertical axis and height of the camera above the ground, in radians.
     yaw: f32,
     pitch: f32,
-    /// How high above the lowest tensor the camera looks, where the tensors are stacked.
+    /// How high above the lowest tensor the camera looks, where the tensors are stacked, or
+    /// above the rim of a spiral that climbs.
     height: f64,
     gpu: Option<Gpu>,
     columns: HashMap<Key, Columns>,
@@ -570,12 +703,40 @@ impl Scene {
         if vw < 2.0 || vh < 2.0 {
             return;
         }
-        // Stacked tensors float at their own heights; everywhere else all lie on the ground.
+        // Stacked tensors float at their own heights and a spiral may climb; everywhere else
+        // all weights lie on the ground.
         let stacked = doc.layout.stacked();
-        let spacing = if stacked { settings.spacing.max(0.01) as f64 } else { 1.0 };
-        let tower = doc.layout.top() * spacing;
+        let helix = doc.layout.helix;
+        let spacing = if doc.layout.only_3d() { settings.spacing.max(0.01) as f64 } else { 1.0 };
+        let tower = helix.map_or(doc.layout.top(), |h| h.top()) * spacing;
         canvas.tall = tower;
-        if !stacked {
+        if let Some(h) = &helix {
+            if canvas.fit_all {
+                // All of it, seen from above at an angle that shows the climb.
+                canvas.fit_all = false;
+                (self.yaw, self.pitch) = (0.6, 0.45);
+                let (sin, cos) = (self.pitch.sin() as f64, self.pitch.cos() as f64);
+                let towards = (self.yaw.sin() as f64, self.yaw.cos() as f64);
+                let side = doc.layout.bounds.w.max(1.0);
+                // How much ground it covers towards the camera, and how tall it then looks.
+                let deep = if h.round { side } else { side * (towards.0.abs() + towards.1.abs()) };
+                let (low, high) = (-deep / 2.0 * sin, (tower * cos).max(deep / 2.0 * sin));
+                // The camera looks at the spiral itself: at the place on the side that faces
+                // it which is seen halfway up the picture.
+                let seen = |far: f64| {
+                    helix_ground(h, spacing, h.cx + towards.0 * far, h.cy + towards.1 * far) * cos - far * sin
+                };
+                let (mut a, mut b) = (0.0, deep);
+                for _ in 0..40 {
+                    let mid = (a + b) / 2.0;
+                    if seen(mid) > (low + high) / 2.0 { a = mid } else { b = mid }
+                }
+                canvas.camera.cx = h.cx + towards.0 * a;
+                canvas.camera.cy = h.cy + towards.1 * a;
+                canvas.camera.zoom =
+                    (vh * 0.78 / (high - low)).min(vw * 0.8 / (deep * 1.1)).min(llm_microscope::camera::MAX_ZOOM);
+            }
+        } else if !stacked {
             self.height = 0.0;
         } else if let Some(t) = canvas.fit_tensor {
             self.height = doc.layout.lift_of(t) * spacing;
@@ -597,7 +758,6 @@ impl Scene {
             // Further back than on the ground, to see the tensor among its neighbours.
             canvas.camera.zoom *= 0.45;
         }
-        let height = self.height;
 
         // ---- input -------------------------------------------------------------------------
         let (shift, scroll, pinch) = ui.input(|i| (i.modifiers.shift, i.smooth_scroll_delta(), i.zoom_delta()));
@@ -632,6 +792,11 @@ impl Scene {
             }
         }
 
+        if let Some(h) = &helix {
+            // The camera looks at the spiral where it is, so that zooming goes towards it.
+            self.height = helix_ground(h, spacing, canvas.camera.cx, canvas.camera.cy);
+        }
+        let height = self.height;
         let zoom = canvas.camera.zoom;
         let aspect = (vw / vh) as f32;
         // At this distance the ground at the centre is as large as in the flat view.
@@ -658,6 +823,10 @@ impl Scene {
                 canvas.hover = nearest
                     .and_then(|(_, t, wx, wz)| doc.layout.hit_in(t, wx, wz))
                     .and_then(|(t, row, col)| canvas.hover_of(doc, mapping, t, row, col));
+            } else if let Some(h) = &helix {
+                let from = [cx + eye.position[0] as f64, height + eye.position[1] as f64, cy + eye.position[2] as f64];
+                canvas.hover = helix_hit(h, spacing, from, eye.sight(x, y, aspect).map(f64::from))
+                    .and_then(|(wx, wz)| canvas.hover_at(doc, mapping, wx, wz));
             } else if let Some((gx, gz, _)) = eye.plane(x, y, aspect, 0.0) {
                 canvas.hover = canvas.hover_at(doc, mapping, cx + gx as f64, cy + gz as f64);
             }
@@ -707,8 +876,9 @@ impl Scene {
                 if !wr.intersects(&reach) {
                     continue;
                 }
-                let up = doc.layout.lift_of(tensor) * spacing - height;
-                if up.abs() > storeys {
+                // The middle of a spiral that climbs is its top.
+                let up = if helix.is_some() { tower } else { doc.layout.lift_of(tensor) * spacing } - height;
+                if helix.is_none() && up.abs() > storeys {
                     continue;
                 }
                 let meta = doc.model.tensors.get(tensor as usize);
@@ -836,6 +1006,10 @@ impl Scene {
                                     info.preview_tiles += c.preview as usize;
                                     let ox = wr.x + tx as f64 * tile_w - canvas.camera.cx;
                                     let oz = origin_y + ty as f64 * tile_h - canvas.camera.cy;
+                                    // From the middle of a spiral that climbs, which is exact.
+                                    let (mx, mz) = helix.map_or((0.0, 0.0), |h| {
+                                        (wr.x + tx as f64 * tile_w - h.cx, origin_y + ty as f64 * tile_h - h.cy)
+                                    });
                                     let place = [
                                         ox as f32,
                                         oz as f32,
@@ -843,8 +1017,8 @@ impl Scene {
                                         texel_h as f32,
                                         up as f32,
                                         0.0,
-                                        0.0,
-                                        0.0,
+                                        mx as f32,
+                                        mz as f32,
                                     ];
                                     draws.push((place, key));
                                 }
@@ -867,9 +1041,12 @@ impl Scene {
 
         // ---- drawing -----------------------------------------------------------------------
         // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
-        // Between stacked tensors it is a fixed part of the space from one to the next instead.
+        // Between stacked tensors it is a fixed part of the space from one to the next instead,
+        // and on a spiral that climbs it is lower, so that the columns do not hide the slope.
         let column = if stacked {
             (doc.layout.lift_step * spacing * 0.4) as f32 * settings.column_height
+        } else if helix.is_some() {
+            (vh / zoom) as f32 * 0.03 * settings.column_height
         } else {
             (vh / zoom) as f32 * 0.09 * settings.column_height
         };
@@ -877,6 +1054,10 @@ impl Scene {
         let globals = Globals {
             view_proj: eye.view_proj(aspect, distance * 0.02, reach_far),
             params: [column, eye.right[0], eye.right[2], settings.lines as u8 as f32],
+            helix: match &helix {
+                Some(h) => [(h.drop * spacing) as f32, if h.round { 2.0 } else { 1.0 }, 0.0, 0.0],
+                None => [0.0; 4],
+            },
         };
         state.queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&globals));
         let stride = gpu.tile_stride as usize;
@@ -989,10 +1170,16 @@ impl Scene {
             let t = (r.w / 2.0 / sin.abs().max(1e-6)).min(r.h / 2.0 / cos.abs().max(1e-6));
             (centre.0 + sin * t, centre.1 + cos * t)
         };
+        // How high the weights at a point of the layout are above the point looked at.
+        let lifted = |tensor: Option<u32>, x: f64, y: f64| match (&helix, tensor) {
+            (Some(h), _) => helix_ground(h, spacing, x, y) - height,
+            (None, Some(t)) => doc.layout.lift_of(t) * spacing - height,
+            (None, None) => 0.0,
+        };
         for &tensor in &named {
             let Some(wr) = doc.layout.rect(tensor) else { continue };
             let (x, y) = anchor(&wr);
-            let Some((at, scale)) = place(x, y, doc.layout.lift_of(tensor) * spacing - height) else { continue };
+            let Some((at, scale)) = place(x, y, lifted(Some(tensor), x, y)) else { continue };
             let what = Explained::Tensor(tensor);
             let explained = canvas.explained == Some(what);
             let room = if stacked {
@@ -1012,8 +1199,8 @@ impl Scene {
             let r = &group.rect;
             let (x, y) = anchor(r);
             let lowest = group.tensors.iter().map(|&t| doc.layout.lift_of(t)).fold(f64::INFINITY, f64::min);
-            let up = if stacked && lowest.is_finite() { lowest * spacing - height } else { 0.0 };
-            if up.abs() > storeys {
+            let up = if stacked && lowest.is_finite() { lowest * spacing - height } else { lifted(None, x, y) };
+            if helix.is_none() && up.abs() > storeys {
                 continue;
             }
             let Some((at, scale)) = place(x, y, up) else { continue };
@@ -1061,6 +1248,37 @@ impl Scene {
             && super::canvas::paint_explanation(ui, &painter, rect, at, &title, &text)
         {
             canvas.explained = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_line_of_sight_meets_the_helix_where_it_first_touches_it() {
+        for round in [false, true] {
+            let helix = Helix { round, cx: 10.5, cy: 10.5, rings: 10.0, drop: 1.0 };
+            for spacing in [1.0, 2.5] {
+                // Straight down, the point below is met.
+                let down = helix_hit(&helix, spacing, [13.5, 100.0, 9.0], [0.0, -1.0, 0.0]).unwrap();
+                assert!((down.0 - 13.5).abs() < 1e-9 && (down.1 - 9.0).abs() < 1e-9);
+                // At an angle from the side the point faces, the point aimed at is met.
+                let (x, y) = (helix.cx + 4.0, helix.cy - 1.5);
+                let up = helix_ground(&helix, spacing, x, y);
+                assert!(up > 0.0 && up < helix.top() * spacing);
+                let towards = [0.6, 0.5, -0.2];
+                let from = [x + towards[0] * 50.0, up + towards[1] * 50.0, y + towards[2] * 50.0];
+                let hit = helix_hit(&helix, spacing, from, towards.map(|t| -t)).unwrap();
+                assert!((hit.0 - x).abs() < 1e-3 && (hit.1 - y).abs() < 1e-3, "{hit:?}");
+                // Beside it and above it nothing is met.
+                assert_eq!(helix_hit(&helix, spacing, [100.0, 5.0, 100.0], [1.0, 0.0, 0.0]), None);
+                assert_eq!(helix_hit(&helix, spacing, [-50.0, 40.0, 10.5], [1.0, 0.0, 0.0]), None);
+            }
+            // Beyond the rim the ground is level, and the middle is the top.
+            assert_eq!(helix_ground(&helix, 2.0, 500.0, 10.5), 0.0);
+            assert_eq!(helix_ground(&helix, 2.0, 10.5, 10.5), 2.0 * helix.top());
         }
     }
 }

@@ -100,14 +100,15 @@ pub struct ViewSettings {
     pub background: Background,
     /// Where the weights are placed.
     pub arrangement: Arrangement,
-    /// The space between stacked tensors, as a multiple of the usual.
+    /// The space between stacked tensors and the steepness of a helix, as a multiple of the usual.
     pub spacing: f32,
 }
 
 impl ViewSettings {
-    /// Whether the 3D view is drawn: when asked for, and always for the stacked tensors.
+    /// Whether the 3D view is drawn: when asked for, and always for the stacked tensors and
+    /// the helixes.
     pub fn three_d(&self) -> bool {
-        self.columns || self.arrangement == Arrangement::Stacked
+        self.columns || self.arrangement.only_3d()
     }
 }
 
@@ -239,8 +240,8 @@ pub struct Canvas {
     pub fit_all: bool,
     /// Set to fit one tensor on the next frame.
     pub fit_tensor: Option<u32>,
-    /// The height of the stack of tensors the 3D view shows, which zooming out must make room
-    /// for; 0 when they lie on the ground.
+    /// The height of the stack of tensors or of the helix the 3D view shows, which zooming out
+    /// must make room for; 0 when the weights lie on the ground.
     pub tall: f64,
     /// How long a contribution tile takes to fade into the one for the next token. `None`
     /// swaps them at once.

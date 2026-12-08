@@ -74,6 +74,87 @@ pub struct Layout {
     pub lift: Vec<f64>,
     /// The distance from one tensor of the stack to the next.
     pub lift_step: f64,
+    /// How the spiral of all weights climbs, where it is drawn as a helix. `None` in every
+    /// other arrangement.
+    pub helix: Option<Helix>,
+}
+
+/// How tall a helix is made, as a multiple of its width.
+const HELIX_ASPECT: f64 = 0.7;
+
+/// A spiral of all weights that climbs as it winds: the middle, where the file starts, is the
+/// top, and every turn outwards lies one step lower, down to the rim.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Helix {
+    /// Whether the spiral is the round one.
+    pub round: bool,
+    /// The middle of the spiral in the layout.
+    pub cx: f64,
+    pub cy: f64,
+    /// Rings around the middle cell.
+    pub rings: f64,
+    /// How far one turn of the spiral descends.
+    pub drop: f64,
+}
+
+impl Helix {
+    /// The helix of a spiral of `rings` rings that fills the square `rect`.
+    fn new(round: bool, rect: &Rect64, rings: u64) -> Self {
+        let mut helix =
+            Helix { round, cx: rect.x + rect.w / 2.0, cy: rect.y + rect.h / 2.0, rings: rings as f64, drop: 0.0 };
+        helix.drop = HELIX_ASPECT * rect.w / helix.turns_in_all();
+        helix
+    }
+
+    /// Turns from the middle to just past the rim.
+    fn turns_in_all(&self) -> f64 {
+        self.rings + 1.5
+    }
+
+    /// How many turns the spiral has made from the middle where it passes a point of the
+    /// layout: the ring the point lies on, and how far round that ring it is. Along the
+    /// winding this only grows, and the end of a ring is level with the start of the next.
+    pub fn turns(&self, x: f64, y: f64) -> f64 {
+        let (x, y) = (x - self.cx, y - self.cy);
+        if self.round {
+            // Anticlockwise from the right, as seen on the flat spiral where y points down.
+            let angle = (-y).atan2(x) / std::f64::consts::TAU;
+            return x.hypot(y) + angle.rem_euclid(1.0);
+        }
+        let k = x.abs().max(y.abs());
+        if k == 0.0 {
+            return 0.0;
+        }
+        // Up the right side, leftwards along the top, down the left side, rightwards along the
+        // bottom: the order of `spiral::index_of`.
+        let along = if x == k && y < k {
+            k - y
+        } else if y == -k {
+            2.0 * k + (k - x)
+        } else if x == -k {
+            4.0 * k + (y + k)
+        } else {
+            6.0 * k + (x + k)
+        };
+        k + along / (8.0 * k)
+    }
+
+    /// The height of the spiral above its rim at a point of the layout.
+    pub fn height(&self, x: f64, y: f64) -> f64 {
+        (self.turns_in_all() - self.turns(x, y)) * self.drop
+    }
+
+    /// The height of the middle above the rim.
+    pub fn top(&self) -> f64 {
+        self.turns_in_all() * self.drop
+    }
+
+    /// Whether the spiral has weights at a point of the layout, give or take a cell at the rim.
+    pub fn covers(&self, x: f64, y: f64) -> bool {
+        let (x, y) = (x - self.cx, y - self.cy);
+        let reach = self.rings + if self.round { 1.0 } else { 0.5 };
+        if self.round { x.hypot(y) < reach } else { x.abs().max(y.abs()) < reach }
+    }
 }
 
 /// Where the weights are placed.
@@ -97,12 +178,18 @@ pub enum Arrangement {
     /// Every tensor in its own shape, one above the other in the order the data flows through
     /// them. Only drawn in 3D.
     Stacked,
+    /// As [`Arrangement::Spiral`], climbing as it winds: the middle is the top of a stepped
+    /// pyramid and the spiral runs down its sides. Only drawn in 3D.
+    SpiralHelix,
+    /// As [`Arrangement::RoundSpiral`], climbing as it winds: the middle is the tip of a cone
+    /// and the spiral runs down around it. Only drawn in 3D.
+    RoundHelix,
     /// The groups of the logical arrangement, the weights of each wound into a round spiral.
     BlockSpirals,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 9] = [
+    pub const ALL: [Arrangement; 11] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -111,8 +198,34 @@ impl Arrangement {
         Arrangement::SpiralBack,
         Arrangement::RoundSpiralBack,
         Arrangement::Stacked,
+        Arrangement::SpiralHelix,
+        Arrangement::RoundHelix,
         Arrangement::BlockSpirals,
     ];
+
+    /// The arrangement that a name given on the command line stands for.
+    pub fn named(name: &str) -> Option<Arrangement> {
+        Some(match name {
+            "logical" => Arrangement::Logical,
+            "physical" => Arrangement::Physical,
+            "sorted" => Arrangement::Sorted,
+            "spiral" | "square" => Arrangement::Spiral,
+            "round" => Arrangement::RoundSpiral,
+            "square-inverse" => Arrangement::SpiralBack,
+            "round-inverse" => Arrangement::RoundSpiralBack,
+            "stacked" => Arrangement::Stacked,
+            "square-3d" => Arrangement::SpiralHelix,
+            "round-3d" => Arrangement::RoundHelix,
+            "block-spirals" => Arrangement::BlockSpirals,
+            _ => return None,
+        })
+    }
+
+    /// Whether the arrangement has no flat view and is always drawn in 3D.
+    pub fn only_3d(self) -> bool {
+        matches!(self, Arrangement::Stacked | Arrangement::SpiralHelix | Arrangement::RoundHelix)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             Arrangement::Logical => "Logical",
@@ -123,6 +236,8 @@ impl Arrangement {
             Arrangement::SpiralBack => "Square spiral, inverse",
             Arrangement::RoundSpiralBack => "Round spiral, inverse",
             Arrangement::Stacked => "Stacked (3D)",
+            Arrangement::SpiralHelix => "Square spiral (3D)",
+            Arrangement::RoundHelix => "Round spiral (3D)",
             Arrangement::BlockSpirals => "Round spiral per block",
         }
     }
@@ -159,6 +274,11 @@ impl Layout {
     /// Whether the tensors are stacked one above the other.
     pub fn stacked(&self) -> bool {
         !self.lift.is_empty()
+    }
+
+    /// Whether the arrangement has no flat view: it is only drawn in 3D.
+    pub fn only_3d(&self) -> bool {
+        self.stacked() || self.helix.is_some()
     }
 
     /// How high a tensor floats; 0 where the tensors are not stacked.
@@ -553,14 +673,21 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 ..Layout::default()
             }
         }
-        Arrangement::Spiral | Arrangement::RoundSpiral | Arrangement::SpiralBack | Arrangement::RoundSpiralBack => {
+        Arrangement::Spiral
+        | Arrangement::RoundSpiral
+        | Arrangement::SpiralBack
+        | Arrangement::RoundSpiralBack
+        | Arrangement::SpiralHelix
+        | Arrangement::RoundHelix => {
+            use Arrangement::{RoundHelix, RoundSpiral, RoundSpiralBack, SpiralHelix};
             let order = Order::new(model);
-            let round = matches!(arrangement, Arrangement::RoundSpiral | Arrangement::RoundSpiralBack);
-            let side = if round { 2 * crate::pyramid::round::rings_for(order.total()) + 1 } else { order.side() };
-            let side = side.min(u32::MAX as u64);
+            let round = matches!(arrangement, RoundSpiral | RoundSpiralBack | RoundHelix);
+            let rings = if round { crate::pyramid::round::rings_for(order.total()) } else { order.rings() };
+            let side = (2 * rings + 1).min(u32::MAX as u64);
+            // The helixes are the spirals from the start of the file, drawn another way.
             let (label, tensor) = match arrangement {
-                Arrangement::Spiral => ("all weights, in a square spiral", SPIRAL),
-                Arrangement::RoundSpiral => ("all weights, in a round spiral", ROUND),
+                Arrangement::Spiral | SpiralHelix => ("all weights, in a square spiral", SPIRAL),
+                RoundSpiral | RoundHelix => ("all weights, in a round spiral", ROUND),
                 Arrangement::SpiralBack => ("all weights, in a square spiral from the end", SPIRAL_BACK),
                 _ => ("all weights, in a round spiral from the end", ROUND_BACK),
             };
@@ -572,6 +699,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 bounds: rect,
                 wrap: 0,
                 all: Some((Band { rect, row0: 0, rows: side }, side as u32)),
+                helix: matches!(arrangement, SpiralHelix | RoundHelix).then(|| Helix::new(round, &rect, rings)),
                 ..Layout::default()
             }
         }
@@ -624,6 +752,130 @@ mod tests {
         // From the end of the file the squares are the same.
         assert_eq!(arrange(&model, Arrangement::SpiralBack).hit(32.5, 32.5), Some((SPIRAL_BACK, 32, 32)));
         assert_eq!(arrange(&model, Arrangement::RoundSpiralBack).hit(35.5, 35.5), Some((ROUND_BACK, 35, 35)));
+    }
+
+    #[test]
+    fn helixes_are_the_spirals_stood_up() {
+        let t =
+            |name: &str, shape: &[u64], offset| TensorMeta::new(name.into(), shape.to_vec(), DType::F32, 0, offset, 0);
+        let model = Model {
+            files: vec![],
+            tensors: vec![t("a", &[1000], 0), t("b", &[100, 30], 4000)],
+            metadata: vec![],
+            format: "test",
+        };
+        for (helix, flat, tensor) in [
+            (Arrangement::SpiralHelix, Arrangement::Spiral, SPIRAL),
+            (Arrangement::RoundHelix, Arrangement::RoundSpiral, ROUND),
+        ] {
+            // The same square of the same weights, so the same tiles; only the helix climbs.
+            let (h, f) = (arrange(&model, helix), arrange(&model, flat));
+            assert_eq!((h.bounds, h.all, h.groups[0].tensors.clone()), (f.bounds, f.all, vec![tensor]));
+            assert!(h.only_3d() && !h.stacked() && !f.only_3d() && f.helix.is_none());
+            let shape = h.helix.unwrap();
+            assert_eq!(
+                (shape.round, shape.cx, shape.cy),
+                (helix == Arrangement::RoundHelix, h.bounds.w / 2.0, h.bounds.h / 2.0)
+            );
+            // The middle is the top, the rim is the ground, and it is a little less tall than wide.
+            assert_eq!(shape.height(shape.cx, shape.cy), shape.top());
+            assert!((shape.top() - HELIX_ASPECT * h.bounds.w).abs() < 1e-9);
+            for (x, y) in [(0.0, 0.0), (h.bounds.w, 0.0), (0.5, h.bounds.h / 2.0), (h.bounds.w / 2.0, h.bounds.h)] {
+                let up = shape.height(x, y);
+                assert!((0.0..2.0 * shape.drop).contains(&up) || (shape.round && up < 0.0), "{up}");
+            }
+            assert!(shape.covers(shape.cx + 3.0, shape.cy - 2.0) && !shape.covers(-1.0, shape.cy));
+        }
+        assert!(!arrange(&model, Arrangement::RoundHelix).helix.unwrap().covers(1.0, 1.0));
+    }
+
+    #[test]
+    fn a_helix_descends_along_the_winding() {
+        use crate::pyramid::round::Round;
+        use crate::pyramid::spiral::index_of;
+        let k = 9i64;
+        let side = (2 * k + 1) as f64;
+        let rect = Rect64 { x: 0.0, y: 0.0, w: side, h: side };
+        let centre = |x: i64, y: i64| ((x + k) as f64 + 0.5, (y + k) as f64 + 0.5);
+
+        // Square: every weight lies a little lower than the one before it, a whole ring lower
+        // than the one a ring further in, and the last one of the square is the lowest.
+        let square = Helix::new(false, &rect, k as u64);
+        let mut turns = vec![0.0; (side * side) as usize];
+        for y in -k..=k {
+            for x in -k..=k {
+                let (wx, wy) = centre(x, y);
+                turns[index_of(x, y) as usize] = square.turns(wx, wy);
+            }
+        }
+        assert_eq!((turns[0], turns[1], turns[8], turns[9]), (0.0, 1.125, 2.0, 2.0625));
+        for pair in turns[1..].windows(2) {
+            assert!(pair[1] > pair[0] && pair[1] - pair[0] <= 0.125 + 1e-12, "{pair:?}");
+        }
+        assert_eq!(turns.last().copied(), Some(k as f64 + 1.0));
+        let (ax, ay) = centre(4, 0);
+        let (bx, by) = centre(5, 0);
+        assert!((square.height(ax, ay) - square.height(bx, by) - square.drop).abs() < 1e-9);
+        assert!(square.height(side, side) >= 0.0 && square.height(side, side) < square.drop);
+
+        // Round: ring after ring lower, and round a ring one turn's worth lower at most.
+        let disc = Round::new(1000);
+        let round = Helix::new(
+            true,
+            &Rect64 { x: 0.0, y: 0.0, w: disc.side() as f64, h: disc.side() as f64 },
+            disc.rings as u64,
+        );
+        let r = disc.rings;
+        let mut cells = vec![(0.0, 0.0); disc.cells() as usize];
+        for y in -r..=r {
+            for x in -r..=r {
+                if let Some(i) = disc.index_of(x, y) {
+                    cells[i as usize] =
+                        ((x * x + y * y) as f64, round.turns((x + r) as f64 + 0.5, (y + r) as f64 + 0.5));
+                }
+            }
+        }
+        assert_eq!(cells[0].1, 0.0);
+        for pair in cells[1..].windows(2) {
+            let ((da, a), (db, b)) = (pair[0], pair[1]);
+            // Within a ring the cells are not all equally far from the middle.
+            assert!((b - a).abs() < 1.5, "{pair:?}");
+            if db.sqrt().floor() > da.sqrt().floor() {
+                assert!((b - a).abs() < 1.0, "{pair:?}");
+            }
+        }
+        // Straight to the right of the middle a ring begins; just below that line it ends.
+        assert!((round.turns(round.cx + 5.0, round.cy) - 5.0).abs() < 1e-9);
+        assert!((round.turns(round.cx + 5.0, round.cy + 1e-6) - 6.0).abs() < 1e-3);
+        assert!((round.turns(round.cx, round.cy - 5.0) - 5.25).abs() < 1e-9);
+    }
+
+    #[test]
+    fn arrangements_have_names() {
+        let names = [
+            "logical",
+            "physical",
+            "sorted",
+            "square",
+            "round",
+            "square-inverse",
+            "round-inverse",
+            "stacked",
+            "square-3d",
+            "round-3d",
+            "block-spirals",
+        ];
+        let found: Vec<Arrangement> = names.iter().filter_map(|n| Arrangement::named(n)).collect();
+        assert_eq!(found, Arrangement::ALL);
+        assert_eq!((Arrangement::named("spiral"), Arrangement::named("helix")), (Some(Arrangement::Spiral), None));
+        assert_eq!(Arrangement::SpiralHelix.label(), "Square spiral (3D)");
+        assert_eq!(Arrangement::RoundHelix.label(), "Round spiral (3D)");
+        let only_3d: Vec<Arrangement> = Arrangement::ALL.into_iter().filter(|a| a.only_3d()).collect();
+        assert_eq!(only_3d, [Arrangement::Stacked, Arrangement::SpiralHelix, Arrangement::RoundHelix]);
+        let mut labels: Vec<&str> = Arrangement::ALL.iter().map(|a| a.label()).collect();
+        labels.sort_unstable();
+        labels.dedup();
+        assert_eq!(labels.len(), Arrangement::ALL.len());
     }
 
     #[test]

@@ -129,6 +129,14 @@ of them.
   close together the stack looks like the usual picture, further apart you can look between
   them. Right-drag or Shift-drag moves up and down the stack, and double-clicking the
   background shows all of it again.
+- **Square spiral (3D)** and **Round spiral (3D)** are the two spirals stood up, a bit like a
+  helix: the spiral descends steadily as it winds outwards, so the first weight of the file is
+  the top and the last tensor is the band at the foot. The square one is a stepped pyramid
+  with the spiral as a ramp around it, the round one a cone. They are only drawn in the 3D
+  view, from the same data as the flat spirals. *Spacing* sets how far one turn lies below
+  the one before it, that is how steep the sides are. Right-drag or Shift-drag moves over the
+  surface, pointing and clicking work as on the flat spirals, and double-clicking the
+  background shows all of it again.
 - **Round spiral per block** keeps the groups of the logical arrangement, but draws each as
   one disc: all the weights of a block in the order of the file, wound into a round spiral
   from the middle, so each tensor is a ring of its block. The discs follow each other in rows,
@@ -136,7 +144,7 @@ of them.
   and clicking work as on the other spirals, and the name of a disc explains its block.
 
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
-`square-inverse`, `round-inverse`, `stacked` or `block-spirals`.
+`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d` or `block-spirals`.
 
 ## Printing
 

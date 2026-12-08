@@ -160,6 +160,22 @@ impl Doc {
                     .to_string(),
             ),
             Arrangement::Stacked => return Some(llm_microscope::explain::explain(&self.model, group)),
+            Arrangement::SpiralHelix => (
+                "All weights, in a square spiral that climbs".to_string(),
+                "Every weight of the model in the order of the file, wound into a square spiral that descends as it \
+                 winds: the first weight is the top of the pyramid, and the others go round it ring after ring, \
+                 anticlockwise, each turn a step lower, so the last tensor of the file is the band at the foot. \
+                 Spacing sets how steep it is. Point at a weight to see which tensor it belongs to."
+                    .to_string(),
+            ),
+            Arrangement::RoundHelix => (
+                "All weights, in a round spiral that climbs".to_string(),
+                "Every weight of the model in the order of the file, wound into a round spiral that descends as it \
+                 winds, like a helix on a cone: the first weight is the tip, and the others go round it in rings \
+                 one weight thick, anticlockwise, each turn a step lower, so the last tensor of the file is the \
+                 ring at the foot. Spacing sets how steep it is. Point at a weight to see which tensor it belongs to."
+                    .to_string(),
+            ),
             // The disc of a group is explained as the group it is made of.
             Arrangement::BlockSpirals => {
                 let (title, text) = llm_microscope::explain::explain(&self.model, self.logical.groups.get(index)?);
@@ -425,17 +441,7 @@ impl App {
             app.settings.view.lines = true;
         }
         if let Some(a) = &app.options.arrangement {
-            app.settings.view.arrangement = match a.as_str() {
-                "physical" => Arrangement::Physical,
-                "sorted" => Arrangement::Sorted,
-                "spiral" | "square" => Arrangement::Spiral,
-                "round" => Arrangement::RoundSpiral,
-                "square-inverse" => Arrangement::SpiralBack,
-                "round-inverse" => Arrangement::RoundSpiralBack,
-                "stacked" => Arrangement::Stacked,
-                "block-spirals" => Arrangement::BlockSpirals,
-                _ => Arrangement::Logical,
-            };
+            app.settings.view.arrangement = Arrangement::named(a).unwrap_or_default();
         }
         if let Some(b) = &app.options.background {
             app.settings.view.background = match b.as_str() {
@@ -840,12 +846,15 @@ impl App {
     /// Starts drawing a large picture of the flat view into `path`.
     fn start_export(&mut self, ctx: &egui::Context, dialog: export::Dialog, path: PathBuf) {
         let Some(doc) = &self.doc else { return };
-        if doc.layout.stacked() {
-            *self.export_result.lock().unwrap() = Some("Stacked tensors have no flat view to export".into());
+        if doc.layout.only_3d() {
+            let what = if doc.layout.stacked() { "stacked tensors have" } else { "a spiral in 3D has" };
+            let mut message = format!("{what} no flat view to export");
             if let Some(shot) = &self.shot {
-                eprintln!("error: stacked tensors have no flat view to export");
+                eprintln!("error: {message}");
                 shot.done.store(true, Ordering::Relaxed);
             }
+            message[..1].make_ascii_uppercase();
+            *self.export_result.lock().unwrap() = Some(message);
             return;
         }
         let area = self.export_area(doc, &dialog);
