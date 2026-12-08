@@ -9,7 +9,7 @@ use super::Doc;
 use super::canvas::{Canvas, Explained, FrameInfo, ViewSettings, activation, views_for};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
-use llm_microscope::layout::Helix;
+use llm_microscope::layout::{Coil, Helix};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
 use llm_microscope::pyramid::{STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, WHOLE};
 use std::collections::HashMap;
@@ -21,6 +21,11 @@ const FOV: f32 = 0.6;
 const COLUMN_PX: f64 = 4.0;
 /// The same for lines, which are drawn as wide as their cell so that no gap is left between them.
 const LINE_PX: f64 = 1.0;
+/// The same on a coiled ribbon, which is only a few columns wide when all of it is in view.
+const COIL_PX: f64 = 2.0;
+/// How far a column of height 1 stands out from a coiled ribbon at most, as a part of the
+/// width of the ribbon.
+const COIL_RELIEF: f64 = 0.1;
 /// The ground drawn reaches this many times further than the flat view would show.
 const REACH: f64 = 1.8;
 /// Tiles turned into columns per frame at most, to keep the view moving.
@@ -39,7 +44,12 @@ struct Globals {
     params: vec4<f32>,
     // Where the weights are a spiral that climbs. x: how far one turn of it descends.
     // y: 0 for no such spiral, 1 for a square one, 2 for a round one.
+    // Where they are a coiled ribbon, y is 3. x: how far the ribbon descends per unit of its
+    // length. z: the radius of the cylinder it is coiled around. w: how far from the axis of
+    // the cylinder the point the camera looks at is.
     helix: vec4<f32>,
+    // x: how far from the axis of a coiled ribbon the camera is, along the ground.
+    coil: vec4<f32>,
 };
 struct TileInfo {
     // Corner of the tile relative to the point the camera looks at.
@@ -49,6 +59,12 @@ struct TileInfo {
     // x: how high the ground of the tile floats above the point the camera looks at; for a
     // spiral that climbs, how high its middle does. z, w: the corner of the tile relative to
     // the middle of such a spiral.
+    //
+    // A tile of a coiled ribbon is placed otherwise. origin: the angle around the cylinder at
+    // which the tile starts, counted from the camera, and how high the upper edge of the ribbon
+    // is there above the point looked at. lift.x: how far across the ribbon the tile starts.
+    // lift.y: how far along the ribbon it may reach. lift.z, w: how far across the ribbon its
+    // stretch of ribbon starts and ends.
     lift: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -107,9 +123,10 @@ fn vs(
     @location(4) colour: vec4<f32>,
 ) -> Out {
     let line = globals.params.w > 0.5;
+    let coiled = globals.helix.y > 2.5;
     var ground = tile.lift.x;
     var lit = 1.0;
-    if globals.helix.y > 0.5 {
+    if !coiled && globals.helix.y > 0.5 {
         // Every corner stands on the spiral where it is, so that the columns join into one
         // slope; a line stands on it with its middle.
         let on = select(corner.xz, vec2<f32>(0.5, 0.5), line);
@@ -122,7 +139,33 @@ fn vs(
         ground + corner.y * height * globals.params.x,
         tile.origin.y + (cell.y + corner.z) * tile.cell.y,
     );
-    if line {
+    if coiled {
+        // Every corner lies on the cylinder where it is, so the ribbon is round however large
+        // its columns are. They stand out from it, and none reaches past its stretch of ribbon.
+        let radius = globals.helix.z;
+        let along = min((cell.x + corner.x) * tile.cell.x, tile.lift.y);
+        let across = clamp(tile.lift.x + (cell.y + corner.z) * tile.cell.y, tile.lift.z, tile.lift.w);
+        let angle = tile.origin.x + along / radius;
+        let far = radius + corner.y * height * globals.params.x;
+        // Sideways as the camera sees it, and towards the camera from the point it looks at.
+        // The latter is worked out so that it stays exact close to that point.
+        let half = sin(angle * 0.5);
+        let sideways = far * sin(angle);
+        let towards = far - globals.helix.w - 2.0 * far * half * half;
+        let right = globals.params.yz;
+        p = vec3<f32>(
+            sideways * right.x - towards * right.y,
+            tile.origin.y - globals.helix.x * along - across,
+            sideways * right.y + towards * right.x,
+        );
+        // Lit from one side, and darker where the inside of the ribbon is seen: on the part
+        // of the cylinder that faces away from the camera.
+        let out = vec2<f32>(sin(angle) * right.x - cos(angle) * right.y, sin(angle) * right.y + cos(angle) * right.x);
+        lit = 0.8 + 0.2 * dot(out, vec2<f32>(-0.5, 0.866));
+        if globals.coil.x * cos(angle) < radius {
+            lit *= 0.72;
+        }
+    } else if line {
         // A line: an upright strip that faces the camera, as wide as its cell.
         let across = (corner.x - 0.5) * max(tile.cell.x, tile.cell.y);
         p.x = tile.origin.x + (cell.x + 0.5) * tile.cell.x + across * globals.params.y;
@@ -159,6 +202,7 @@ struct Globals {
     view_proj: [f32; 16],
     params: [f32; 4],
     helix: [f32; 4],
+    coil: [f32; 4],
 }
 
 /// One box from (0, 0, 0) to (1, 1, 1): position and normal of the four corners of each face.
@@ -285,6 +329,46 @@ impl Eye {
         let t = (FOV / 2.0).tan();
         std::array::from_fn(|i| self.forward[i] + self.right[i] * x * t * aspect + self.up[i] * y * t)
     }
+
+    /// Whether any of a ball may be in view: one of `radius` around a point given relative to
+    /// the point looked at, with nothing drawn further away than `far`.
+    fn sees(&self, at: [f32; 3], radius: f32, aspect: f32, far: f32) -> bool {
+        let from: [f32; 3] = std::array::from_fn(|i| at[i] - self.position[i]);
+        let (x, y, z) = (dot(from, self.right), dot(from, self.up), dot(from, self.forward));
+        let t = (FOV / 2.0).tan();
+        z + radius > 0.0
+            && z - radius < far
+            && y.abs() <= z * t + radius * t.hypot(1.0)
+            && x.abs() <= z * t * aspect + radius * (t * aspect).hypot(1.0)
+    }
+}
+
+/// How far from the axis of a coiled ribbon the camera looks, when it is `distance` from that
+/// point: at the axis from far away, so that all of the coil turns in place, and at the ribbon
+/// itself from close by, so that zooming goes up to the weights and not through them.
+fn coil_focus(coil: &Coil, distance: f64) -> f64 {
+    coil.radius * (1.0 - distance / (4.0 * coil.radius)).clamp(0.0, 1.0)
+}
+
+/// The point of the layout whose weight a line of sight first meets on a coiled ribbon: on the
+/// outside of the near half or, through the space between the turns, on the inside of the far
+/// half. The line starts at `from` and runs along `along`; both are given across, up and along
+/// the ground, from the top of the axis of the cylinder. The ribbon starts on the side that
+/// the last of the three points to, and from there goes round towards the first.
+fn coil_hit(coil: &Coil, spacing: f64, from: [f64; 3], along: [f64; 3]) -> Option<(f64, f64)> {
+    // Where the line goes into the cylinder and where it comes out of it.
+    let a = along[0] * along[0] + along[2] * along[2];
+    let b = 2.0 * (from[0] * along[0] + from[2] * along[2]);
+    let c = from[0] * from[0] + from[2] * from[2] - coil.radius * coil.radius;
+    let root = (b * b - 4.0 * a * c).sqrt();
+    if a < 1e-18 || !root.is_finite() {
+        return None;
+    }
+    [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)].into_iter().filter(|&s| s > 0.0).find_map(|s| {
+        let at: [f64; 3] = std::array::from_fn(|i| from[i] + along[i] * s);
+        let (far, across) = coil.at(at[0].atan2(at[2]), -at[1], spacing)?;
+        Some(coil.flat(far, across))
+    })
 }
 
 /// The height above its rim of a spiral that climbs, at a point of the layout: its own height
@@ -415,7 +499,7 @@ pub struct Scene {
     yaw: f32,
     pitch: f32,
     /// How high above the lowest tensor the camera looks, where the tensors are stacked, or
-    /// above the rim of a spiral that climbs.
+    /// above the rim of a spiral that climbs, or above the foot of a coiled ribbon.
     height: f64,
     gpu: Option<Gpu>,
     columns: HashMap<Key, Columns>,
@@ -707,10 +791,42 @@ impl Scene {
         // all weights lie on the ground.
         let stacked = doc.layout.stacked();
         let helix = doc.layout.helix;
+        let coil = doc.layout.coil;
         let spacing = if doc.layout.only_3d() { settings.spacing.max(0.01) as f64 } else { 1.0 };
-        let tower = helix.map_or(doc.layout.top(), |h| h.top()) * spacing;
+        let tower = match &coil {
+            Some(c) => c.height(spacing),
+            None => helix.map_or(doc.layout.top(), |h| h.top()) * spacing,
+        };
         canvas.tall = tower;
-        if let Some(h) = &helix {
+        if let Some(c) = &coil {
+            let b = doc.layout.bounds;
+            let middle = (b.x + b.w / 2.0, b.y + b.h / 2.0);
+            if let Some(r) = canvas.fit_tensor.take().and_then(|t| doc.layout.rect(t)) {
+                // The middle of the tensor, from the side it is on.
+                canvas.fit_all = false;
+                (canvas.camera.cx, canvas.camera.cy) = middle;
+                let (along, across) = c.ribbon(r.x + r.w / 2.0, r.y + r.h / 2.0);
+                self.yaw = (along / c.radius).rem_euclid(std::f64::consts::TAU) as f32;
+                self.height = tower - c.drop(along, spacing) - across;
+                canvas.camera.zoom = (vh * 0.5 / r.h.min(c.band))
+                    .min(vw * 0.8 / r.w.min(c.radius))
+                    .min(llm_microscope::camera::MAX_ZOOM);
+            } else if canvas.fit_all {
+                // All of it, seen from the side and a little from above.
+                canvas.fit_all = false;
+                (canvas.camera.cx, canvas.camera.cy) = middle;
+                (self.yaw, self.pitch) = (0.6, 0.3);
+                let seen = tower * (self.pitch.cos() as f64) + 2.0 * c.radius * (self.pitch.sin() as f64);
+                canvas.camera.zoom =
+                    (vh * 0.76 / seen).min(vw * 0.8 / (2.0 * c.radius)).min(llm_microscope::camera::MAX_ZOOM);
+                self.height = tower / 2.0;
+            }
+            // The flat camera stays where it is: moving it, as the keys do, moves round the
+            // coil and up and down it instead.
+            self.yaw += ((canvas.camera.cx - middle.0) / c.radius) as f32;
+            self.height -= canvas.camera.cy - middle.1;
+            (canvas.camera.cx, canvas.camera.cy) = middle;
+        } else if let Some(h) = &helix {
             if canvas.fit_all {
                 // All of it, seen from above at an angle that shows the climb.
                 canvas.fit_all = false;
@@ -769,7 +885,11 @@ impl Scene {
             // Along the ground: sideways as on screen, and towards or away from the camera.
             let (sin, cos) = (self.yaw.sin() as f64, self.yaw.cos() as f64);
             let (dx, dy) = (d.x as f64 / canvas.camera.zoom, d.y as f64 / canvas.camera.zoom);
-            if stacked {
+            if let Some(c) = &coil {
+                // Round the coil, and up and down it.
+                self.yaw -= (dx / c.radius) as f32;
+                self.height += dy / (self.pitch.cos() as f64).max(0.35);
+            } else if stacked {
                 // Sideways as on screen, and up and down the stack.
                 canvas.camera.cx -= cos * dx;
                 canvas.camera.cy -= -sin * dx;
@@ -796,12 +916,22 @@ impl Scene {
             // The camera looks at the spiral where it is, so that zooming goes towards it.
             self.height = helix_ground(h, spacing, canvas.camera.cx, canvas.camera.cy);
         }
+        if coil.is_some() {
+            // Kept small, so that the angle stays exact however often the coil is turned.
+            self.yaw = (self.yaw + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI;
+            self.height = self.height.clamp(-0.1 * tower, 1.1 * tower);
+        }
         let height = self.height;
         let zoom = canvas.camera.zoom;
         let aspect = (vw / vh) as f32;
         // At this distance the ground at the centre is as large as in the flat view.
         let distance = (vh / zoom / 2.0) as f32 / (FOV / 2.0).tan();
         let eye = Eye::new(self.yaw, self.pitch, distance);
+        // A coiled ribbon is drawn around the point looked at: how far that is from the axis of
+        // the cylinder, towards the camera, and how far below the top of the coil.
+        let focus = coil.map_or(0.0, |c| coil_focus(&c, distance as f64));
+        let sunk = tower - height;
+        let (yaw_sin, yaw_cos) = ((self.yaw as f64).sin(), (self.yaw as f64).cos());
 
         // ---- pointer -----------------------------------------------------------------------
         canvas.hover = None;
@@ -823,6 +953,14 @@ impl Scene {
                 canvas.hover = nearest
                     .and_then(|(_, t, wx, wz)| doc.layout.hit_in(t, wx, wz))
                     .and_then(|(t, row, col)| canvas.hover_of(doc, mapping, t, row, col));
+            } else if let Some(c) = &coil {
+                let from = [
+                    focus * yaw_sin + eye.position[0] as f64,
+                    eye.position[1] as f64 - sunk,
+                    focus * yaw_cos + eye.position[2] as f64,
+                ];
+                canvas.hover = coil_hit(c, spacing, from, eye.sight(x, y, aspect).map(f64::from))
+                    .and_then(|(wx, wz)| canvas.hover_at(doc, mapping, wx, wz));
             } else if let Some(h) = &helix {
                 let from = [cx + eye.position[0] as f64, height + eye.position[1] as f64, cy + eye.position[2] as f64];
                 canvas.hover = helix_hit(h, spacing, from, eye.sight(x, y, aspect).map(f64::from))
@@ -855,6 +993,34 @@ impl Scene {
             w: flat.w * REACH,
             h: flat.h * REACH,
         };
+        // What of a coiled ribbon is in view is found tile by tile, on the cylinder.
+        let reach = if coil.is_some() { doc.layout.bounds } else { reach };
+        let reach_far = distance * (1.0 + REACH as f32 * 3.0);
+        // How far a column of height 1 stands out from a coiled ribbon: a part of what is in
+        // view, as on the ground, but never so far that the turns are hidden.
+        let relief = coil.map_or(0.0, |c| (c.band * COIL_RELIEF).min(vh / zoom * 0.05) * settings.column_height as f64);
+        // Whether any of a stretch of a coiled ribbon may be in view: one that starts `along`
+        // and `across` the ribbon and is `long` and `wide`. And the angle around the cylinder
+        // at which it starts, counted from the camera, and how high its upper edge is there
+        // above the point looked at.
+        let yaw = self.yaw as f64;
+        let on_coil = |c: &Coil, along: f64, across: f64, long: f64, wide: f64| {
+            let turn = |along: f64| {
+                let angle = along / c.radius - yaw;
+                (angle + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
+            };
+            let rise = |along: f64| sunk - c.drop(along, spacing);
+            // No point of a stretch is further from its middle than half of it is long.
+            let angle = turn(along + long / 2.0);
+            let (sideways, towards) = (c.radius * angle.sin(), c.radius * angle.cos() - focus);
+            let middle = [
+                (sideways * yaw_cos + towards * yaw_sin) as f32,
+                (rise(along + long / 2.0) - across - wide / 2.0) as f32,
+                (towards * yaw_cos - sideways * yaw_sin) as f32,
+            ];
+            let radius = (long / 2.0).hypot(wide / 2.0 + c.drop(long / 2.0, spacing)) + relief.abs();
+            (eye.sees(middle, radius as f32, aspect, reach_far), turn(along), rise(along))
+        };
         let rgb = mapping.colormap == Colormap::Rgb;
         let mut wanted: Vec<(f32, TileKey)> = Vec::new();
         let mut wanted_views: Vec<View> = Vec::new();
@@ -878,11 +1044,13 @@ impl Scene {
                 }
                 // The middle of a spiral that climbs is its top.
                 let up = if helix.is_some() { tower } else { doc.layout.lift_of(tensor) * spacing } - height;
-                if helix.is_none() && up.abs() > storeys {
+                if stacked && up.abs() > storeys {
                     continue;
                 }
                 let meta = doc.model.tensors.get(tensor as usize);
-                named.push(tensor);
+                if coil.is_none() {
+                    named.push(tensor);
+                }
                 if let Some(meta) = meta {
                     if !meta.drawable() {
                         continue;
@@ -917,7 +1085,11 @@ impl Scene {
                     _ => doc.store.stats(views[0]),
                 };
                 // The level whose columns are COLUMN_PX to twice that wide at the centre.
-                let wide = if settings.lines { LINE_PX } else { COLUMN_PX };
+                let wide = match coil {
+                    _ if settings.lines => LINE_PX,
+                    Some(_) => COIL_PX,
+                    None => COLUMN_PX,
+                };
                 let level = ((wide / zoom / geom.stride as f64).log2().ceil().max(0.0) as u8).min(geom.max_level());
                 if level >= STORED_LEVEL {
                     wanted_views.extend_from_slice(views);
@@ -933,6 +1105,14 @@ impl Scene {
                         continue;
                     }
                     let origin_y = wr.y - band.row0 as f64;
+                    // The stretch of a coiled ribbon that the band lies on: where it starts
+                    // along the ribbon, and how far across the ribbon the band starts.
+                    let stretch = coil.map(|c| c.ribbon(wr.x, wr.y));
+                    if let (Some(c), Some((along, across))) = (&coil, stretch)
+                        && !on_coil(c, along, across, wr.w, wr.h).0
+                    {
+                        continue;
+                    }
                     let top = reach.y.max(wr.y) - origin_y;
                     let bottom = reach.bottom().min(wr.bottom()) - origin_y;
                     let tx0 = (((reach.x - wr.x) / tile_w).floor().max(0.0) as u32).min(nx.saturating_sub(1));
@@ -950,6 +1130,28 @@ impl Scene {
                                 .min(h as u64) as u32;
                             if lo >= hi {
                                 continue;
+                            }
+                            // Where the tile is on a coiled ribbon, if any of it is in view.
+                            let mut coiled = None;
+                            if let (Some(c), Some((along, across))) = (&coil, stretch) {
+                                let (left, long) = (tx as f64 * tile_w, tile_w.min(wr.w - tx as f64 * tile_w));
+                                let start = across + origin_y + ty as f64 * tile_h - wr.y;
+                                let (first, last) = (start + lo as f64 * texel_h, start + hi as f64 * texel_h);
+                                let (first, last) = (first.max(across), last.min(across + wr.h));
+                                let (seen, angle, rise) = on_coil(c, along + left, first, long, last - first);
+                                if !seen {
+                                    continue;
+                                }
+                                coiled = Some([
+                                    angle as f32,
+                                    rise as f32,
+                                    texel_w as f32,
+                                    texel_h as f32,
+                                    start as f32,
+                                    long as f32,
+                                    across as f32,
+                                    (across + wr.h) as f32,
+                                ]);
                             }
                             let key = Key { tensor, band: band_index as u16, display: mapping.display, level, tx, ty };
                             let keys = views.iter().map(|&view| TileKey { view, level, tx, ty });
@@ -1020,7 +1222,7 @@ impl Scene {
                                         mx as f32,
                                         mz as f32,
                                     ];
-                                    draws.push((place, key));
+                                    draws.push((coiled.unwrap_or(place), key));
                                 }
                             }
                         }
@@ -1043,21 +1245,25 @@ impl Scene {
         // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
         // Between stacked tensors it is a fixed part of the space from one to the next instead,
         // and on a spiral that climbs it is lower, so that the columns do not hide the slope.
-        let column = if stacked {
+        // On a coiled ribbon it is a part of the width of the ribbon.
+        let column = if coil.is_some() {
+            relief as f32
+        } else if stacked {
             (doc.layout.lift_step * spacing * 0.4) as f32 * settings.column_height
         } else if helix.is_some() {
             (vh / zoom) as f32 * 0.03 * settings.column_height
         } else {
             (vh / zoom) as f32 * 0.09 * settings.column_height
         };
-        let reach_far = distance * (1.0 + REACH as f32 * 3.0);
         let globals = Globals {
             view_proj: eye.view_proj(aspect, distance * 0.02, reach_far),
             params: [column, eye.right[0], eye.right[2], settings.lines as u8 as f32],
-            helix: match &helix {
-                Some(h) => [(h.drop * spacing) as f32, if h.round { 2.0 } else { 1.0 }, 0.0, 0.0],
-                None => [0.0; 4],
+            helix: match (&helix, &coil) {
+                (_, Some(c)) => [c.drop(1.0, spacing) as f32, 3.0, c.radius as f32, focus as f32],
+                (Some(h), _) => [(h.drop * spacing) as f32, if h.round { 2.0 } else { 1.0 }, 0.0, 0.0],
+                (None, None) => [0.0; 4],
             },
+            coil: [focus as f32 + distance * self.pitch.cos(), 0.0, 0.0, 0.0],
         };
         state.queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&globals));
         let stride = gpu.tile_stride as usize;
@@ -1119,7 +1325,9 @@ impl Scene {
         painter.text(
             rect.left_bottom() + vec2(8.0, -6.0),
             egui::Align2::LEFT_BOTTOM,
-            if stacked {
+            if coil.is_some() {
+                "Drag to turn  ·  right-drag or Shift-drag to move up, down and around  ·  scroll to zoom"
+            } else if stacked {
                 "Drag to turn  ·  right-drag or Shift-drag to move up, down and sideways  ·  scroll to zoom"
             } else {
                 "Drag to turn  ·  right-drag or Shift-drag to move  ·  scroll to zoom"
@@ -1145,7 +1353,12 @@ impl Scene {
         // Where a point of the layout, lifted to the top of the tallest column, is on screen,
         // and how many pixels one weight is wide there.
         let place = |x: f64, y: f64, up: f64| -> Option<(egui::Pos2, f32)> {
-            let p = [(x - canvas.camera.cx) as f32, up as f32 + column.max(0.0), (y - canvas.camera.cy) as f32, 1.0];
+            let mut p =
+                [(x - canvas.camera.cx) as f32, up as f32 + column.max(0.0), (y - canvas.camera.cy) as f32, 1.0];
+            if coil.is_some() {
+                // The one name of a coiled ribbon stands on top of it, on the axis.
+                p = [(-focus * yaw_sin) as f32, sunk as f32, (-focus * yaw_cos) as f32, 1.0];
+            }
             let m = &globals.view_proj;
             let clip: Vec<f32> = (0..4).map(|r| (0..4).map(|c| m[c * 4 + r] * p[c]).sum()).collect();
             if clip[3] <= distance * 0.02 {
@@ -1200,13 +1413,13 @@ impl Scene {
             let (x, y) = anchor(r);
             let lowest = group.tensors.iter().map(|&t| doc.layout.lift_of(t)).fold(f64::INFINITY, f64::min);
             let up = if stacked && lowest.is_finite() { lowest * spacing - height } else { lifted(None, x, y) };
-            if helix.is_none() && up.abs() > storeys {
+            if stacked && up.abs() > storeys {
                 continue;
             }
             let Some((at, scale)) = place(x, y, up) else { continue };
             // Only while the tensors inside are too small to carry their own names, or while
             // its explanation is open. An open one is placed first, so that it is not dropped.
-            let width = r.w as f32 * scale;
+            let width = coil.map_or(r.w, |c| 2.0 * c.radius) as f32 * scale;
             let what = Explained::Group(index);
             let explained = canvas.explained == Some(what);
             if (width > 60.0 && width < 700.0) || explained {
@@ -1255,6 +1468,74 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_line_of_sight_meets_the_coil_outside_or_through_it_inside() {
+        let coil = Coil { row: 600.0, band: 20.0, bands: 20.0, radius: 100.0 };
+        let around = std::f64::consts::TAU * coil.radius;
+        // Where a place on the ribbon is, as `coil_hit` is given its points.
+        let point = |along: f64, across: f64, spacing: f64| {
+            let angle = along / coil.radius;
+            [coil.radius * angle.sin(), -coil.drop(along, spacing) - across, coil.radius * angle.cos()]
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        for spacing in [1.0, 2.0] {
+            for (along, across) in [(30.0, 4.0), (3.3 * around, 10.0), (7.0 * around + 50.0, 19.5)] {
+                let at = point(along, across, spacing);
+                // From outside, at an angle from above: the place aimed at.
+                let from = [at[0] * 3.0, at[1] + 70.0, at[2] * 3.0];
+                let hit = coil_hit(&coil, spacing, from, std::array::from_fn(|i| at[i] - from[i])).unwrap();
+                assert!(near(hit, coil.flat(along, across)), "{hit:?}");
+            }
+            // Level through the axis from the other side. In the middle of the ribbon the line
+            // comes in between two turns over there, and meets the inside of this one.
+            let (along, across) = (4.25 * around, 10.0);
+            let at = point(along, across, spacing);
+            let from = [-3.0 * at[0], at[1], -3.0 * at[2]];
+            let through = [at[0], 0.0, at[2]];
+            assert!(near(coil_hit(&coil, spacing, from, through).unwrap(), coil.flat(along, across)));
+            // Looking the other way there is nothing.
+            assert_eq!(coil_hit(&coil, spacing, from, through.map(|t| -t)), None);
+        }
+        // Where the turn on the other side is in the way, that one is met: half a turn back.
+        let (along, across) = (4.25 * around, 2.0);
+        let at = point(along, across, 1.0);
+        let hit = coil_hit(&coil, 1.0, [-3.0 * at[0], at[1], -3.0 * at[2]], [at[0], 0.0, at[2]]).unwrap();
+        assert!(near(hit, coil.flat(along - around / 2.0, across + 0.75 * coil.band)), "{hit:?}");
+        // Beside the coil, above it and below it nothing is met.
+        assert_eq!(coil_hit(&coil, 1.0, [150.0, -50.0, -400.0], [0.0, 0.0, 1.0]), None);
+        assert_eq!(coil_hit(&coil, 1.0, [0.0, 50.0, -400.0], [0.0, 0.0, 1.0]), None);
+        assert_eq!(coil_hit(&coil, 1.0, [0.0, -coil.height(1.0) - 50.0, -400.0], [0.0, 0.0, 1.0]), None);
+        assert_eq!(coil_hit(&coil, 1.0, [0.0, 50.0, 0.0], [0.0, -1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn the_camera_looks_at_the_axis_of_a_coil_from_afar_and_at_the_ribbon_from_close_by() {
+        let coil = Coil { row: 600.0, band: 20.0, bands: 20.0, radius: 100.0 };
+        assert_eq!((coil_focus(&coil, 4000.0), coil_focus(&coil, 400.0), coil_focus(&coil, 0.0)), (0.0, 0.0, 100.0));
+        let mut last = 0.0;
+        for distance in [300.0, 200.0, 100.0, 10.0] {
+            let focus = coil_focus(&coil, distance);
+            assert!(focus > last && focus < coil.radius);
+            last = focus;
+        }
+    }
+
+    #[test]
+    fn the_eye_sees_what_is_in_front_of_it() {
+        let eye = Eye::new(0.6, 0.3, 100.0);
+        let (aspect, far) = (1.5, 640.0);
+        assert!(eye.sees([0.0; 3], 1.0, aspect, far));
+        // Behind the camera, beyond what is drawn, and far to the side.
+        assert!(!eye.sees(eye.position.map(|p| p * 1.5), 10.0, aspect, far));
+        assert!(!eye.sees(eye.position.map(|p| -p * 8.0), 10.0, aspect, far));
+        assert!(!eye.sees(eye.right.map(|r| r * 100.0), 10.0, aspect, far));
+        // A ball that reaches into view is seen, however far to the side its middle is.
+        assert!(eye.sees(eye.right.map(|r| r * 100.0), 60.0, aspect, far));
+        // Further round a coil, in the direction its ribbon runs, is further right on screen.
+        let on = |angle: f32| [50.0 * angle.sin(), 0.0, 50.0 * angle.cos()];
+        assert!(dot(on(0.7), eye.right) > dot(on(0.6), eye.right));
+    }
 
     #[test]
     fn a_line_of_sight_meets_the_helix_where_it_first_touches_it() {

@@ -77,6 +77,94 @@ pub struct Layout {
     /// How the spiral of all weights climbs, where it is drawn as a helix. `None` in every
     /// other arrangement.
     pub helix: Option<Helix>,
+    /// How the rectangle of all tensors is cut into a ribbon and coiled, where that is what is
+    /// drawn. `None` in every other arrangement.
+    pub coil: Option<Coil>,
+}
+
+/// Turns a coil is given, more or less.
+const COIL_TURNS: f64 = 12.0;
+/// How tall a coil is made, as a multiple of its width.
+const COIL_ASPECT: f64 = 2.2;
+/// The space between two turns of a coil, as a part of the width of its ribbon.
+const COIL_GAP: f64 = 0.5;
+
+/// A ribbon of all weights coiled around an upright cylinder. The rectangle of all tensors in
+/// file order is cut into bands of `band` rows, and each band follows the one above it along
+/// the ribbon. The ribbon starts at the top and descends steadily as it winds, with space
+/// between one turn and the next.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Coil {
+    /// The width of the rectangle: how far along the ribbon one band reaches.
+    pub row: f64,
+    /// Rows of the rectangle in one band: the width of the ribbon.
+    pub band: f64,
+    /// Bands that the rectangle is cut into.
+    pub bands: f64,
+    /// The radius of the cylinder.
+    pub radius: f64,
+}
+
+impl Coil {
+    /// The coil of a rectangle of `rows` rows of `width` weights.
+    fn new(width: u64, rows: u64) -> Self {
+        let (row, tall) = (width.max(1) as f64, rows.max(1) as f64);
+        // The ribbon as wide as makes a coil of the wanted shape with the wanted turns.
+        let rise = 1.0 + COIL_GAP;
+        let band = (row * tall * COIL_ASPECT / (rise * std::f64::consts::PI * COIL_TURNS * COIL_TURNS)).sqrt();
+        let band = band.round().clamp(1.0, tall);
+        let bands = (tall / band).ceil();
+        // The radius that gives the shape, now that the ribbon has its whole number of bands.
+        let radius = (bands * row * rise * band / (4.0 * std::f64::consts::PI * COIL_ASPECT)).sqrt();
+        Coil { row, band, bands, radius }
+    }
+
+    /// The length of the ribbon.
+    pub fn length(&self) -> f64 {
+        self.bands * self.row
+    }
+
+    /// How far one turn lies below the one before it. `spacing` stretches the space between
+    /// them, so the turns never overlap.
+    pub fn pitch(&self, spacing: f64) -> f64 {
+        self.band * (1.0 + COIL_GAP * spacing)
+    }
+
+    /// How far below its start the upper edge of the ribbon is, `along` it.
+    pub fn drop(&self, along: f64, spacing: f64) -> f64 {
+        self.pitch(spacing) * along / (std::f64::consts::TAU * self.radius)
+    }
+
+    /// The height of the whole coil.
+    pub fn height(&self, spacing: f64) -> f64 {
+        self.drop(self.length(), spacing) + self.band
+    }
+
+    /// Where a point of the rectangle is on the ribbon: how far along it and how far across.
+    pub fn ribbon(&self, x: f64, y: f64) -> (f64, f64) {
+        let band = (y / self.band).floor().clamp(0.0, self.bands - 1.0);
+        (band * self.row + x, y - band * self.band)
+    }
+
+    /// The point of the rectangle that lies `along` and `across` the ribbon.
+    pub fn flat(&self, along: f64, across: f64) -> (f64, f64) {
+        let band = (along / self.row).floor().clamp(0.0, self.bands - 1.0);
+        (along - band * self.row, band * self.band + across)
+    }
+
+    /// The place on the ribbon, along and across it, that lies at `angle` around the cylinder,
+    /// counted from where the ribbon starts, and `depth` below its top. `None` in the space
+    /// between the turns and beyond the ends.
+    pub fn at(&self, angle: f64, depth: f64, spacing: f64) -> Option<(f64, f64)> {
+        let pitch = self.pitch(spacing);
+        let turn = angle.rem_euclid(std::f64::consts::TAU) / std::f64::consts::TAU;
+        // Below the upper edge of the first turn at this angle, turn after turn.
+        let below = depth - pitch * turn;
+        let turns = (below / pitch).floor();
+        let across = below - turns * pitch;
+        let along = (turns + turn) * std::f64::consts::TAU * self.radius;
+        (below >= 0.0 && across < self.band && along < self.length()).then_some((along, across))
+    }
 }
 
 /// How tall a helix is made, as a multiple of its width.
@@ -184,12 +272,15 @@ pub enum Arrangement {
     /// As [`Arrangement::RoundSpiral`], climbing as it winds: the middle is the tip of a cone
     /// and the spiral runs down around it. Only drawn in 3D.
     RoundHelix,
+    /// As [`Arrangement::Physical`], cut into a ribbon that is coiled around a cylinder: a
+    /// helix that starts at the top and winds downwards. Only drawn in 3D.
+    Coil,
     /// The groups of the logical arrangement, the weights of each wound into a round spiral.
     BlockSpirals,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 11] = [
+    pub const ALL: [Arrangement; 12] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -200,6 +291,7 @@ impl Arrangement {
         Arrangement::Stacked,
         Arrangement::SpiralHelix,
         Arrangement::RoundHelix,
+        Arrangement::Coil,
         Arrangement::BlockSpirals,
     ];
 
@@ -216,6 +308,7 @@ impl Arrangement {
             "stacked" => Arrangement::Stacked,
             "square-3d" => Arrangement::SpiralHelix,
             "round-3d" => Arrangement::RoundHelix,
+            "helix" => Arrangement::Coil,
             "block-spirals" => Arrangement::BlockSpirals,
             _ => return None,
         })
@@ -223,7 +316,7 @@ impl Arrangement {
 
     /// Whether the arrangement has no flat view and is always drawn in 3D.
     pub fn only_3d(self) -> bool {
-        matches!(self, Arrangement::Stacked | Arrangement::SpiralHelix | Arrangement::RoundHelix)
+        matches!(self, Arrangement::Stacked | Arrangement::SpiralHelix | Arrangement::RoundHelix | Arrangement::Coil)
     }
 
     pub fn label(self) -> &'static str {
@@ -238,6 +331,7 @@ impl Arrangement {
             Arrangement::Stacked => "Stacked (3D)",
             Arrangement::SpiralHelix => "Square spiral (3D)",
             Arrangement::RoundHelix => "Round spiral (3D)",
+            Arrangement::Coil => "Helix (3D)",
             Arrangement::BlockSpirals => "Round spiral per block",
         }
     }
@@ -278,7 +372,7 @@ impl Layout {
 
     /// Whether the arrangement has no flat view: it is only drawn in 3D.
     pub fn only_3d(&self) -> bool {
-        self.stacked() || self.helix.is_some()
+        self.stacked() || self.helix.is_some() || self.coil.is_some()
     }
 
     /// How high a tensor floats; 0 where the tensors are not stacked.
@@ -630,14 +724,29 @@ fn width_for(total: u64) -> u64 {
     ((total as f64 * ASPECT).sqrt().ceil() as u64).div_ceil(3).max(1) * 3
 }
 
-/// Lays the model out in one of the three arrangements.
+/// The parts of a band that lies at whole rows of the layout, cut at every multiple of `every`
+/// rows of the layout.
+fn cut(band: &Band, every: u64) -> Vec<Band> {
+    let (top, every) = (band.rect.y as u64, every.max(1));
+    let mut out = Vec::new();
+    let mut done = 0;
+    while done < band.rows {
+        let rows = (every - (top + done) % every).min(band.rows - done);
+        let rect = Rect64 { y: (top + done) as f64, h: rows as f64, ..band.rect };
+        out.push(Band { rect, row0: band.row0 + done, rows });
+        done += rows;
+    }
+    out
+}
+
+/// Lays the model out in one of the arrangements.
 pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
     let n = model.tensors.len();
     match arrangement {
         Arrangement::Logical => layout(model),
         Arrangement::Stacked => stacked(model),
         Arrangement::BlockSpirals => block_spirals(model),
-        Arrangement::Physical => {
+        Arrangement::Physical | Arrangement::Coil => {
             // In the order of the file. Every tensor starts a new row, so the last row of
             // each is only partly filled.
             let mut order: Vec<u32> = (0..n as u32).filter(|&t| model.tensors[t as usize].count > 0).collect();
@@ -655,7 +764,18 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
                 y += rows;
             }
             out.bounds = Rect64 { x: 0.0, y: 0.0, w: width as f64, h: y as f64 };
-            out.groups = vec![Group { label: "all tensors, in file order".into(), tensors: order, rect: out.bounds }];
+            let mut label = "all tensors, in file order";
+            if arrangement == Arrangement::Coil {
+                // The same rectangle and the same tiles, with every tensor cut where the
+                // ribbon is, so that each of its bands lies on one stretch of the ribbon.
+                let coil = Coil::new(width, y);
+                for bands in &mut out.bands {
+                    *bands = bands.iter().flat_map(|b| cut(b, coil.band as u64)).collect();
+                }
+                out.coil = Some(coil);
+                label = "all tensors, in a helix";
+            }
+            out.groups = vec![Group { label: label.into(), tensors: order, rect: out.bounds }];
             out
         }
         Arrangement::Sorted => {
@@ -851,6 +971,85 @@ mod tests {
     }
 
     #[test]
+    fn a_coil_is_the_rectangle_of_all_tensors_cut_into_a_ribbon() {
+        let model = model(&[
+            ("a.weight", [300, 100]),
+            ("a.bias", [1, 100]),
+            ("b.weight", [500, 100]),
+            ("b.bias", [1, 7]),
+            ("c.weight", [200, 100]),
+        ]);
+        let (flat, coiled) = (arrange(&model, Arrangement::Physical), arrange(&model, Arrangement::Coil));
+        let coil = coiled.coil.unwrap();
+        // The same rectangle of the same tensors at the same width, so the same tiles.
+        assert_eq!((coiled.wrap, coiled.bounds, &coiled.rects), (flat.wrap, flat.bounds, &flat.rects));
+        assert_eq!(coiled.groups[0].tensors, flat.groups[0].tensors);
+        assert!(coiled.only_3d() && !coiled.stacked() && coiled.helix.is_none() && flat.coil.is_none());
+        assert_eq!((coil.row, coil.bands), (flat.bounds.w, (flat.bounds.h / coil.band).ceil()));
+        assert!(coil.band >= 2.0 && coil.band.fract() == 0.0 && coil.bands >= 8.0, "{coil:?}");
+
+        // Every tensor keeps all its rows, in order, and none of its bands crosses a cut.
+        for (t, bands) in coiled.bands.iter().enumerate() {
+            let whole = flat.bands[t][0];
+            assert_eq!(bands.iter().map(|b| b.rows).sum::<u64>(), whole.rows);
+            let mut row = 0;
+            for b in bands {
+                assert_eq!((b.row0, b.rect.y, b.rect.h), (row, whole.rect.y + row as f64, b.rows as f64));
+                assert_eq!((b.rect.y / coil.band).floor(), ((b.rect.bottom() - 1.0) / coil.band).floor());
+                row += b.rows;
+            }
+        }
+        assert!(coiled.bands[2].len() > 1);
+        // Pointing at the rectangle finds the same weights as in the flat arrangement.
+        for (x, y) in [(0.5, 0.5), (17.5, coil.band + 0.5), (3.5, flat.bounds.h - 0.5), (60.5, 3.0 * coil.band - 0.5)] {
+            assert_eq!(coiled.hit(x, y), flat.hit(x, y), "{x} {y}");
+        }
+
+        // The shape: about the wanted number of turns, taller than wide, and with room
+        // between the turns that the spacing stretches.
+        let turns = coil.length() / (std::f64::consts::TAU * coil.radius);
+        assert!((8.0..=20.0).contains(&turns), "{turns}");
+        let shape = coil.height(1.0) / (2.0 * coil.radius);
+        assert!((1.8..=2.8).contains(&shape), "{shape}");
+        assert_eq!(coil.pitch(1.0), 1.5 * coil.band);
+        assert!(coil.pitch(0.25) > coil.band && coil.pitch(4.0) == 3.0 * coil.band);
+        assert!((coil.drop(std::f64::consts::TAU * coil.radius, 2.0) - coil.pitch(2.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_place_on_the_coil_is_a_place_in_the_rectangle() {
+        let coil = Coil::new(600, 400);
+        assert!(coil.bands > 2.0);
+        // Along the ribbon one band follows the other; across it are the rows of the band.
+        assert_eq!(coil.ribbon(5.0, 0.0), (5.0, 0.0));
+        assert_eq!(coil.ribbon(5.0, coil.band + 2.5), (605.0, 2.5));
+        assert_eq!(coil.ribbon(599.5, 2.0 * coil.band - 0.5), (1199.5, coil.band - 0.5));
+        for (x, y) in [(0.0, 0.0), (12.25, 7.5), (599.0, 399.5), (300.0, coil.band), (1.0, 3.0 * coil.band - 0.25)] {
+            let (along, across) = coil.ribbon(x, y);
+            assert!((0.0..coil.length()).contains(&along) && (0.0..coil.band).contains(&across));
+            let back = coil.flat(along, across);
+            assert!((back.0 - x).abs() < 1e-9 && (back.1 - y).abs() < 1e-9, "{back:?}");
+        }
+        // Around the cylinder and down it: the place on the ribbon, turn after turn.
+        let around = std::f64::consts::TAU * coil.radius;
+        for spacing in [0.25, 1.0, 3.0] {
+            for (along, across) in
+                [(0.0, 0.0), (10.0, 3.5), (2.6 * around, coil.band - 0.01), (coil.length() - 1.0, 1.0)]
+            {
+                let angle = along / coil.radius;
+                let depth = coil.drop(along, spacing) + across;
+                let found = coil.at(angle, depth, spacing).unwrap();
+                assert!((found.0 - along).abs() < 1e-6 && (found.1 - across).abs() < 1e-6, "{found:?}");
+                // Just below the ribbon is the space before the next turn.
+                assert_eq!(coil.at(angle, coil.drop(along, spacing) + coil.band + 0.01, spacing), None);
+            }
+            // Above the start and below the end there is nothing.
+            assert_eq!(coil.at(1.0, 0.0, spacing), None);
+            assert_eq!(coil.at(0.5, coil.height(spacing) + coil.pitch(spacing), spacing), None);
+        }
+    }
+
+    #[test]
     fn arrangements_have_names() {
         let names = [
             "logical",
@@ -863,15 +1062,20 @@ mod tests {
             "stacked",
             "square-3d",
             "round-3d",
+            "helix",
             "block-spirals",
         ];
         let found: Vec<Arrangement> = names.iter().filter_map(|n| Arrangement::named(n)).collect();
         assert_eq!(found, Arrangement::ALL);
-        assert_eq!((Arrangement::named("spiral"), Arrangement::named("helix")), (Some(Arrangement::Spiral), None));
+        assert_eq!((Arrangement::named("spiral"), Arrangement::named("coil")), (Some(Arrangement::Spiral), None));
+        assert_eq!(Arrangement::Coil.label(), "Helix (3D)");
         assert_eq!(Arrangement::SpiralHelix.label(), "Square spiral (3D)");
         assert_eq!(Arrangement::RoundHelix.label(), "Round spiral (3D)");
         let only_3d: Vec<Arrangement> = Arrangement::ALL.into_iter().filter(|a| a.only_3d()).collect();
-        assert_eq!(only_3d, [Arrangement::Stacked, Arrangement::SpiralHelix, Arrangement::RoundHelix]);
+        assert_eq!(
+            only_3d,
+            [Arrangement::Stacked, Arrangement::SpiralHelix, Arrangement::RoundHelix, Arrangement::Coil]
+        );
         let mut labels: Vec<&str> = Arrangement::ALL.iter().map(|a| a.label()).collect();
         labels.sort_unstable();
         labels.dedup();

@@ -664,6 +664,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "Every tensor in its own shape, one floating above the other as a network is usually drawn: the embedding at the bottom, the blocks above it in order and the output on top. Drawn in 3D.",
                 "The square spiral as a stepped pyramid: the first weight of the file is the top, and the spiral runs down the sides as it winds outwards. Drawn in 3D.",
                 "The round spiral as a cone: the first weight of the file is the tip, and the spiral runs down around it like a helix as it winds outwards. Drawn in 3D.",
+                "All tensors in the order of the file on one ribbon, coiled around a cylinder like a spring: the first weight of the file is at the top, and the ribbon winds downwards with space between its turns. Drawn in 3D.",
                 "The groups of the logical arrangement, each as one disc: all the weights of a block in the order of the file, wound into a round spiral.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
@@ -692,6 +693,8 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
             ui.label("Spacing");
             ui.add(egui::Slider::new(&mut view.spacing, 0.25..=16.0).logarithmic(true)).on_hover_text(if stacked {
                 "The space between one tensor of the stack and the next."
+            } else if view.arrangement == Arrangement::Coil {
+                "The space between one turn of the helix and the next."
             } else {
                 "The space between one turn of the spiral and the next: how steeply it climbs."
             });

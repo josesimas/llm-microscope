@@ -176,6 +176,11 @@ impl Doc {
                  ring at the foot. Spacing sets how steep it is. Point at a weight to see which tensor it belongs to."
                     .to_string(),
             ),
+            Arrangement::Coil => (
+                "All tensors, in a helix".to_string(),
+                "Every tensor of the model in the order of the file, as in the physical arrangement, on one ribbon                  that is coiled around a cylinder like a spring. The rectangle of all tensors is cut into bands, and                  each band follows the one above it along the ribbon, so the first weight of the file is at the top                  and the last at the foot. Through the space between the turns the inside of the far side is seen,                  a little darker. Spacing sets how far apart the turns are. Point at a weight to see which tensor                  it belongs to."
+                    .to_string(),
+            ),
             // The disc of a group is explained as the group it is made of.
             Arrangement::BlockSpirals => {
                 let (title, text) = llm_microscope::explain::explain(&self.model, self.logical.groups.get(index)?);
@@ -847,7 +852,11 @@ impl App {
     fn start_export(&mut self, ctx: &egui::Context, dialog: export::Dialog, path: PathBuf) {
         let Some(doc) = &self.doc else { return };
         if doc.layout.only_3d() {
-            let what = if doc.layout.stacked() { "stacked tensors have" } else { "a spiral in 3D has" };
+            let what = match &doc.layout {
+                l if l.stacked() => "stacked tensors have",
+                l if l.coil.is_some() => "a helix has",
+                _ => "a spiral in 3D has",
+            };
             let mut message = format!("{what} no flat view to export");
             if let Some(shot) = &self.shot {
                 eprintln!("error: {message}");

@@ -137,6 +137,15 @@ of them.
   the one before it, that is how steep the sides are. Right-drag or Shift-drag moves over the
   surface, pointing and clicking work as on the flat spirals, and double-clicking the
   background shows all of it again.
+- **Helix (3D)** is the physical arrangement on one ribbon, coiled around a cylinder like a
+  spring or a strip of film wound round a tube. The rectangle of all tensors is cut into
+  bands, and each band follows the one above it along the ribbon, so the first weight of the
+  file is at the top and the ribbon winds downwards to the last. Between one turn and the next
+  there is space, through which the inside of the far side is seen, a little darker. It is
+  only drawn in the 3D view, from the same data as the physical arrangement. *Spacing* sets
+  how far apart the turns are. Dragging turns the helix around its axis, right-drag or
+  Shift-drag moves around it and up and down, pointing and clicking work as in the physical
+  arrangement, and double-clicking the background shows all of it again.
 - **Round spiral per block** keeps the groups of the logical arrangement, but draws each as
   one disc: all the weights of a block in the order of the file, wound into a round spiral
   from the middle, so each tensor is a ring of its block. The discs follow each other in rows,
@@ -144,7 +153,8 @@ of them.
   and clicking work as on the other spirals, and the name of a disc explains its block.
 
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
-`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d` or `block-spirals`.
+`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d`, `helix` or
+`block-spirals`.
 
 ## Printing
 
