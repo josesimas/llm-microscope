@@ -24,7 +24,7 @@ for _name in os.listdir(os.path.join(SITE, "img")):
 ARRANGEMENT = {
     "logical": "Logical", "physical": "Physical", "sorted": "Sorted by value", "square": "Square spiral",
     "round": "Round spiral", "square-inverse": "Square spiral, inverse", "round-inverse": "Round spiral, inverse",
-    "stacked": "Stacked (3D)", "helix": "Helix (3D)", "block-spirals": "Round spiral per block",
+    "stacked": "Stacked (3D)", "helix": "Helix (3D)", "sphere": "Sphere (3D)", "block-spirals": "Round spiral per block",
 }
 DISPLAY = {"values": "Weight values", "rgb": "Weight values", "codes": "Quantization codes",
            "steps": "Quantization steps", "diff": "Difference"}
@@ -49,6 +49,7 @@ ABOUT = {
     "round-inverse": "A round spiral that starts at the end of the file and winds outwards towards its beginning.",
     "stacked": "The tensors stacked in the order the model uses them, one plate each.",
     "block-spirals": "One round spiral for each block of the model.",
+    "sphere": "Every weight in file order on the surface of a ball, the start of the file at the top pole.",
     "helix": "Every weight in file order on one ribbon, coiled round a cylinder from the top down.",
 }
 
@@ -93,6 +94,8 @@ SECTIONS = [
          ("qwen38-27b-round-hot", ""),
          ("minicpm-helix", ""),
          ("nemotron-helix", ""),
+         ("minicpm-sphere", ""),
+         ("nemotron-sphere", ""),
          ("qwen38-27b-square-hot", ""),
          ("qwen38-27b-square", ""),
          ("qwen35-35b-round", ""),
