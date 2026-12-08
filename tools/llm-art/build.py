@@ -103,6 +103,7 @@ SECTIONS = [
      [
          ("qwen3-4b-logical", ""),
          ("amalia-logical", ""),
+         ("bonsai-logical", "One bit per weight: every weight is plus or minus the scale of its block of 128, so what shows here is the scale."),
          ("muse-logical", ""),
          ("inkling-physical", ""),
          ("qwen4-logical", ""),
@@ -432,7 +433,7 @@ def main():
 </div>{motion()}</div></header>
 {"".join(body)}
 <section class="colophon"><div class="colophon-inner reveal"><div><p class="eyebrow">Colophon</p><h2>How these were made</h2></div><div>
-<p>The pictures come straight out of LLM Microscope: the flat ones from <em>Export large PNG for printing</em>, 2400 pixels wide and reduced to 1600 for this page, the two in 3D from the window itself. The settings listed beside each picture are the ones in the app's Display panel; everything not listed was left as the app starts.</p>
+<p>The pictures come straight out of LLM Microscope: the flat ones from <em>Export large PNG for printing</em>, 2400 pixels wide and reduced to 1600 for this page, the 3D ones and the three largest models from the window itself, which is why those show the names of the blocks and a small map in the corner. The settings listed beside each picture are the ones in the app's Display panel; everything not listed was left as the app starts.</p>
 <p>The models are GGUF files as published for local use, most of them quantized to four or eight bits per weight, and the adapters are safetensors files. Where two files of the same model existed, only one is shown.</p>
 </div></div></section>
 </main>

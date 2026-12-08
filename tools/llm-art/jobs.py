@@ -112,6 +112,7 @@ JOBS = [
     job("qwen36-27b-logical", "qwen36-27b", "logical", "grey"),
     job("glm47-round-inverse", "glm47", "round-inverse", "plasma", aggregate="rms"),
     job("glm47-logical", "glm47", "logical", "grey", aggregate="range", background="white"),
+    job("bonsai-logical", "bonsai", "logical", "bluered", aggregate="rms"),
     job("muse-logical", "muse", "logical", "magma", aggregate="maxabs"),
     job("amalia-logical", "amalia", "logical", "plasma", aggregate="rms"),
     job("amalia-round", "amalia", "round", "turbo", aggregate="rms"),
