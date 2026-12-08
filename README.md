@@ -246,7 +246,11 @@ embedding table, only the row of the token is kept.
 This is for looking, not for speed. Weights are decoded from the file each time they are used,
 so one token costs one pass over the whole file: about a quarter of a second for a 2B model on
 a many-core machine, and proportionally longer for larger ones. Supported are GGUF models with
-the `llama`, `qwen2` or `qwen3` architecture and a byte-level BPE tokenizer. Chat templates are
+the `llama`, `qwen2`, `qwen3` or `qwen35` architecture and a byte-level BPE tokenizer. In Qwen 3.5
+models (`qwen35`, which is also what Qwen 3.6 and later dense models use) three blocks out of
+four have a gated delta net in place of attention: those blocks keep a memory instead of
+looking back at earlier tokens, so they stay dark in the grid of attention heads. The
+mixture-of-experts variants (`qwen35moe`) are not supported. Chat templates are
 not applied; *Chat format* wraps the prompt as one ChatML user message for models that use
 those tokens, and special tokens such as `<|im_start|>` can be typed into the prompt directly.
 The tokenizer approximates each model's word-splitting rules, so unusual text may be split

@@ -598,7 +598,8 @@ impl Runner {
                 match guard.as_deref() {
                     None => {
                         ui.weak(
-                            "Works with Llama- and Qwen-style GGUF models. One token takes one pass over the file.",
+                            "Works with Llama- and Qwen-style GGUF models, Qwen 3.5 included. One token takes one \
+                             pass over the file.",
                         );
                     }
                     Some(s) => match &s.state {
