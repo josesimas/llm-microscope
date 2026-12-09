@@ -2,6 +2,8 @@
 
 This is an application for visualising the weights of an LLM file. The goal is to be able to load and navigate any type of weights file (ggml/gguf, safetensors, etc including quantized files) and map their weights to an image. Each weight corresponds to a pixel when fully zoomed in. As you zoom out then groups of weights are averaged together to create a pixel. The value of each weight is mapped to a 0-255 grey level with other schemes such as grouping weights in threes to create a virtual RGB pixel.
 
+A compilation of images: [https://josesimas.com/llm-art](https://josesimas.com/llm-art/)
+
 ## What the weight values look like
 
 Most weights fall roughly between −0.1 and +0.1, in a bell-shaped spread around 0. Negative values are as common as positive ones.
