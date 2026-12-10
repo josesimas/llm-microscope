@@ -277,6 +277,20 @@ records; Esc cancels. Every token is recorded once its picture is complete, so t
 smooth however long the tiles take to load. This needs [ffmpeg](https://ffmpeg.org) on the
 `PATH`. From the command line: `llm-microscope model.gguf --prompt "…" --video tokens.mp4`.
 
+### A video of a turn in 3D
+
+*File → Export a turn as video…* turns the 3D view once around, from wherever it is turned
+to now, and saves that as an MP4 file. The video shows the 3D view alone, at the size it has
+in the window, with the zoom, tilt and lighting as they are; it ends one step short of where
+it started, so it loops without a jump. *Turn takes* below it sets how long the video is, 12
+seconds unless changed. Leave the view alone while it records; Esc cancels, and the view is
+back where it was afterwards. It works for every arrangement in 3D and for *3D columns*, and
+needs ffmpeg as well. With *GIF too* ticked, as it is at first, the turn is also saved as a
+GIF for a web page, beside the video and under the same name: 640 pixels wide, 15 frames a
+second, playing over and over. From the command line:
+`llm-microscope model.gguf --arrangement plant --turn turn.mp4 --turn-seconds 12`; add
+`--turn-no-gif` for the video alone.
+
 The pin at the right of the panel keeps it open, which is how it starts. Unpinned, the panel
 slides away when the pointer leaves it, leaving a one-line strip at the bottom of the window;
 point at the strip to bring it back.

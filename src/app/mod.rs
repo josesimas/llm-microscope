@@ -318,6 +318,12 @@ pub struct Options {
     pub highlight: Option<(f32, f32)>,
     /// With `prompt`: save the walk through the tokens as a video to this file, then quit.
     pub video: Option<PathBuf>,
+    /// Save one turn of the 3D view as a video to this file, then quit.
+    pub turn: Option<PathBuf>,
+    /// With `turn`: how many seconds the turn takes.
+    pub turn_seconds: Option<f32>,
+    /// With `turn`: do not save a GIF beside the video.
+    pub turn_no_gif: bool,
     /// With `screenshot`: wait until every tensor's zoom levels are built.
     pub wait_build: bool,
     /// Save a large picture of the flat view to this file once everything has loaded, then quit.
@@ -369,8 +375,14 @@ pub struct App {
     video: Option<video::Recording>,
     /// The part of the window a video shows: everything between the menu and the status bar.
     video_area: egui::Rect,
-    /// Close the window when the video is finished (`--video`).
+    /// Close the window when the video is finished (`--video`, `--turn`).
     quit_after_video: bool,
+    /// Set when the user asks for a video of a turn of the 3D view.
+    turn_requested: bool,
+    /// How many seconds a turn of the 3D view takes in its video.
+    turn_seconds: f32,
+    /// Whether a GIF for the web is saved beside the video of a turn.
+    turn_gif: bool,
 }
 
 const SETTINGS_KEY: &str = "settings";
@@ -448,13 +460,20 @@ impl App {
             video: None,
             video_area: egui::Rect::NOTHING,
             quit_after_video: false,
+            turn_requested: false,
+            turn_seconds: 12.0,
+            turn_gif: true,
         };
         if let Some(speed) = app.settings.run_speed.filter(|s| s.is_finite() && *s > 0.0) {
             app.runner.speed = speed;
         }
         // A scripted screenshot must not catch a fade half way.
         app.runner.crossfade = app.shot.is_none() && app.settings.run_crossfade.unwrap_or(true);
-        app.quit_after_video = app.options.video.is_some();
+        app.quit_after_video = app.options.video.is_some() || app.options.turn.is_some();
+        app.turn_gif = !app.options.turn_no_gif;
+        if let Some(seconds) = app.options.turn_seconds {
+            app.turn_seconds = seconds.clamp(1.0, 120.0);
+        }
         // Scripted runs of a prompt always show the panel.
         app.runner.pinned = app.settings.run_panel_pinned.unwrap_or(true) || app.options.prompt.is_some();
         if app.options.sample_diff {
@@ -806,10 +825,55 @@ impl App {
         self.runner.select(0);
     }
 
-    /// Drives a video recording: shows one token after the other and photographs each.
+    /// Starts recording one turn of the 3D view, from where it is turned to now. Asks for the
+    /// file unless one is given.
+    fn start_turn(&mut self, ctx: &egui::Context, path: Option<PathBuf>) {
+        if self.video.is_some() || self.doc.is_none() || !self.settings.view.three_d() {
+            return;
+        }
+        if !video::available() {
+            *self.export_result.lock().unwrap() =
+                Some("Exporting a video needs ffmpeg: install it and make sure it is on the PATH".into());
+            return;
+        }
+        let Some(path) = path
+            .or_else(|| rfd::FileDialog::new().add_filter("MP4 video", &["mp4"]).set_file_name("turn.mp4").save_file())
+        else {
+            return;
+        };
+        *self.export_result.lock().unwrap() = None;
+        let ctx = ctx.clone();
+        let frames = video::turn_frames(self.turn_seconds);
+        let (from, gif) = (self.scene.yaw(), self.turn_gif);
+        self.video = Some(video::Recording::start_turn(path, frames, from, gif, move || ctx.request_repaint()));
+    }
+
+    /// Drives a video recording: shows one token after the other, or the 3D view turned a
+    /// little further each time, and photographs each.
     fn record(&mut self, ctx: &egui::Context) {
         if std::mem::take(&mut self.runner.want_video) {
             self.start_video(ctx, None);
+        }
+        if std::mem::take(&mut self.turn_requested) {
+            self.start_turn(ctx, None);
+        }
+        if self.options.turn.is_some() {
+            ctx.request_repaint();
+            let fitted = !self.canvas.fit_all && self.canvas.fit_tensor.is_none();
+            if self.doc.is_none() && self.error.is_none() {
+                // Still opening the model.
+            } else if self.doc.is_none() || !self.settings.view.three_d() {
+                eprintln!("--turn needs a model and a view in 3D: an arrangement in 3D, or --3d");
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.options.turn = None;
+            } else if fitted && !self.runner.busy() {
+                let path = self.options.turn.take();
+                self.start_turn(ctx, path);
+                if self.video.is_none() {
+                    eprintln!("{}", self.export_result.lock().unwrap().clone().unwrap_or_default());
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
         }
         if self.options.video.is_some() {
             ctx.request_repaint();
@@ -832,16 +896,27 @@ impl App {
         if self.doc.is_none() || self.runner.busy() || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             recording.cancel();
         }
+        // A turn is of the 3D view: it ends when the view is made flat.
+        if recording.turn.is_some() && !self.settings.view.three_d() {
+            recording.cancel();
+        }
         let info = self.canvas.info;
-        let settled = self.runner.showing() == Some(recording.token)
-            && info.missing_tiles == 0
-            && info.waiting_scale == 0
-            && !info.pending_uploads;
+        let turn = recording.turn;
+        let shown = match turn {
+            Some(_) => true,
+            None => self.runner.showing() == Some(recording.token),
+        };
+        let settled = shown && info.missing_tiles == 0 && info.waiting_scale == 0 && !info.pending_uploads;
         match recording.advance(settled) {
             video::Next::Wait => {}
-            video::Next::Select(token) => self.runner.select(token),
+            video::Next::Select(token) => match turn {
+                Some(from) => self.scene.set_yaw(from + video::turn_angle(token, recording.total)),
+                None => self.runner.select(token),
+            },
             video::Next::Capture(sink) => {
-                let (area, ppp) = (self.video_area, ctx.pixels_per_point());
+                // A turn shows the 3D view alone, the walk through the tokens the panels too.
+                let area = if turn.is_some() { self.canvas.rect } else { self.video_area };
+                let ppp = ctx.pixels_per_point();
                 ctx.request_screenshot(move |image| {
                     let part = image.region(&area, Some(ppp));
                     let [w, h] = part.resolution();
@@ -850,6 +925,10 @@ impl App {
             }
             video::Next::Finished(message) => {
                 self.video = None;
+                // Back to where the turn started, also when it was cancelled half-way.
+                if let Some(from) = turn {
+                    self.scene.set_yaw(from);
+                }
                 if self.quit_after_video {
                     eprintln!("{message}");
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);

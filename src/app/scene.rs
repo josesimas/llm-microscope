@@ -986,6 +986,15 @@ fn instances(
 }
 
 impl Scene {
+    /// The angle the view is turned to around the upright axis, in radians.
+    pub fn yaw(&self) -> f32 {
+        self.yaw
+    }
+
+    pub fn set_yaw(&mut self, yaw: f32) {
+        self.yaw = yaw;
+    }
+
     pub fn clear(&mut self) {
         self.columns.clear();
     }

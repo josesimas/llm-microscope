@@ -34,6 +34,9 @@ Usage: llm-microscope [FILE] [options]
   --neuron BLOCK:N     with --analysis trace: the neuron to trace
   --highlight LO:HI    with --select: pick out that tensor's weights from LO up to HI
   --video MP4          with --prompt: save the walk through the tokens as a video, then quit
+  --turn MP4           in 3D: save one turn of the view as a video that can be looped, then quit
+  --turn-seconds N     with --turn: how long the turn takes, 1 to 120 (12)
+  --turn-no-gif        with --turn: do not save a GIF for the web beside the video
   --display MODE       values | rgb | codes | steps | diff
   --aggregate MODE     mean | rms | maxabs | min | max | range
   --colormap NAME      grey | bluered | purple | brown | spectral | viridis | inferno | magma |
@@ -101,6 +104,12 @@ fn parse_args() -> Result<app::Options, String> {
                 o.shading = Some(value("--shading")?.parse().map_err(|_| "--shading needs a number".to_string())?)
             }
             "--video" => o.video = Some(PathBuf::from(value("--video")?)),
+            "--turn" => o.turn = Some(PathBuf::from(value("--turn")?)),
+            "--turn-no-gif" => o.turn_no_gif = true,
+            "--turn-seconds" => {
+                o.turn_seconds =
+                    Some(value("--turn-seconds")?.parse().map_err(|_| "--turn-seconds needs a number".to_string())?)
+            }
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with("--") => return Err(format!("unknown option {other}")),
             path => o.path = Some(PathBuf::from(path)),

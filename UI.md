@@ -575,6 +575,21 @@ complete. The status bar shows the progress and a **Cancel** button; `Esc` cance
 
 This needs [ffmpeg](https://ffmpeg.org) on the `PATH`.
 
+### Exporting a turn of the 3D view
+
+**File → Export a turn as video…** asks for a file name and then turns the 3D view once
+around, from wherever it is turned to now, recording 30 frames a second. The video shows the 3D
+view alone, at the size it has in the window, and ends one step short of where it started, so
+it can be looped. **Turn takes**, below it in the menu, sets its length from 1 to 120 seconds.
+The status bar shows "Recording video: frame N of M" and a **Cancel** button; `Esc` cancels
+too. Afterwards the view is back where it was. The entry is greyed out in the flat view. From
+the command line: `--turn turn.mp4`, with `--turn-seconds N` for the length.
+
+With **GIF too** ticked, as it is at first, the turn is also saved as a GIF for a web page,
+beside the video and under the same name: 640 pixels wide, 15 frames a second, playing over
+and over. The status bar names both files when they are written. `--turn-no-gif` leaves it
+out on the command line.
+
 ### What the canvas shows during a run
 
 On the first token of a run, **Show** switches to *Contributions*. Weights never change while a

@@ -1,6 +1,7 @@
-//! Recording the walk through the tokens as a video.
+//! Recording the walk through the tokens as a video, or a turn of the 3D view.
 //!
-//! The window is photographed once per token, when its picture is complete. A background
+//! The window is photographed once per token, when its picture is complete, or once for every
+//! frame of a turn. A background
 //! thread turns the photographs into frames (holding each one for as long as playback would,
 //! and fading from one to the next) and pipes them to `ffmpeg`, which writes the file.
 
@@ -18,6 +19,55 @@ pub const FPS: u32 = 30;
 const TAIL_SECONDS: f32 = 1.0;
 /// A token whose picture is still incomplete after this long is recorded as it is.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// A frame of a turn after the first is recorded as it is after this long: what was complete
+/// from one side is nearly so from the next.
+const TURN_PATIENCE: Duration = Duration::from_millis(1500);
+
+/// The width in pixels and the frames a second of the GIF made of a turn: small enough for a
+/// web page.
+const GIF_WIDTH: u32 = 640;
+const GIF_FPS: u32 = 15;
+
+/// Where the GIF of a video is saved: beside it, under the same name.
+pub fn gif_path(video: &Path) -> PathBuf {
+    video.with_extension("gif")
+}
+
+/// Makes a GIF of a finished video, in colours picked for it, that plays over and over.
+fn write_gif(video: &Path) -> Result<PathBuf> {
+    let gif = gif_path(video);
+    let filter = format!(
+        "fps={GIF_FPS},scale='min({GIF_WIDTH},iw)':-2:flags=lanczos,split[a][b];\
+         [a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle"
+    );
+    let output = ffmpeg()
+        .args(["-y", "-loglevel", "error", "-i"])
+        .arg(video)
+        .args(["-filter_complex", &filter, "-loop", "0"])
+        .arg(&gif)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .context("cannot start ffmpeg")?;
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&gif);
+        let said = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg failed: {}", said.lines().last().unwrap_or("no message").trim());
+    }
+    Ok(gif)
+}
+
+/// How many frames a turn of this many seconds has.
+pub fn turn_frames(seconds: f32) -> usize {
+    ((seconds * FPS as f32).round() as usize).max(2)
+}
+
+/// How far the view has turned in a frame of a turn, in radians: once around over all frames,
+/// so that the frame after the last would be the first again and the video can be looped.
+pub fn turn_angle(frame: usize, frames: usize) -> f32 {
+    std::f32::consts::TAU * frame as f32 / frames.max(1) as f32
+}
 
 /// One photograph of the window, RGBA.
 pub struct Frame {
@@ -43,9 +93,12 @@ impl Sink {
 }
 
 pub struct Recording {
-    /// The token being recorded, and how many there are.
+    /// The token being recorded, and how many there are. In a turn they are its frames.
     pub token: usize,
     pub total: usize,
+    /// For a turn of the 3D view: the angle it started at. `None` for the walk through the
+    /// tokens.
+    pub turn: Option<f32>,
     sink: Option<Sink>,
     /// Photographs taken but not yet encoded.
     waiting: Arc<AtomicUsize>,
@@ -100,6 +153,24 @@ impl Recording {
         fade_seconds: f32,
         repaint: impl Fn() + Send + 'static,
     ) -> Self {
+        Self::begin(path, total, seconds_per_token, fade_seconds, TAIL_SECONDS, false, repaint)
+    }
+
+    /// A turn of the 3D view that started at the angle `from`: `total` frames, each shown once.
+    /// With `gif` a GIF of it for the web is saved beside the video.
+    pub fn start_turn(path: PathBuf, total: usize, from: f32, gif: bool, repaint: impl Fn() + Send + 'static) -> Self {
+        Self { turn: Some(from), ..Self::begin(path, total, 1.0 / FPS as f32, 0.0, 0.0, gif, repaint) }
+    }
+
+    fn begin(
+        path: PathBuf,
+        total: usize,
+        seconds_per_token: f32,
+        fade_seconds: f32,
+        tail_seconds: f32,
+        gif: bool,
+        repaint: impl Fn() + Send + 'static,
+    ) -> Self {
         let (tx, rx) = channel();
         let waiting = Arc::new(AtomicUsize::new(0));
         let delivered = Arc::new(AtomicUsize::new(0));
@@ -109,12 +180,16 @@ impl Recording {
         std::thread::Builder::new()
             .name("video".into())
             .spawn(move || {
-                let result = encode(&path, rx, seconds_per_token, fade_seconds, &waiting2, &cancel2);
+                let result = encode(&path, rx, seconds_per_token, fade_seconds, tail_seconds, &waiting2, &cancel2);
                 let message = if cancel2.load(Ordering::Relaxed) {
                     let _ = std::fs::remove_file(&path);
                     "Video export cancelled".to_string()
                 } else {
                     match result {
+                        Ok(seconds) if gif => match write_gif(&path) {
+                            Ok(gif) => format!("Saved {} ({seconds:.1} s) and {}", path.display(), gif.display()),
+                            Err(e) => format!("Saved {} ({seconds:.1} s), but not the GIF: {e:#}", path.display()),
+                        },
                         Ok(seconds) => format!("Saved {} ({seconds:.1} s)", path.display()),
                         Err(e) => {
                             let _ = std::fs::remove_file(&path);
@@ -129,6 +204,7 @@ impl Recording {
         Self {
             token: 0,
             total,
+            turn: None,
             sink: Some(Sink { tx, waiting: waiting.clone(), delivered: delivered.clone() }),
             waiting,
             delivered,
@@ -179,7 +255,8 @@ impl Recording {
             return Next::Wait;
         }
         self.quiet_frames = if settled { self.quiet_frames + 1 } else { 0 };
-        if self.quiet_frames >= 3 || self.since.elapsed() > PATIENCE {
+        let patience = if self.turn.is_some() && self.token > 0 { TURN_PATIENCE } else { PATIENCE };
+        if self.quiet_frames >= 3 || self.since.elapsed() > patience {
             self.requested = true;
             return Next::Capture(self.sink.clone().unwrap());
         }
@@ -227,6 +304,7 @@ fn encode(
     frames: Receiver<Frame>,
     seconds_per_token: f32,
     fade_seconds: f32,
+    tail_seconds: f32,
     waiting: &AtomicUsize,
     cancel: &AtomicBool,
 ) -> Result<f32> {
@@ -279,7 +357,7 @@ fn encode(
         && let Some(last) = &previous
     {
         let pipe = child.stdin.as_mut().unwrap();
-        for _ in 0..(TAIL_SECONDS * FPS as f32) as usize {
+        for _ in 0..(tail_seconds * FPS as f32) as usize {
             if let Err(e) = pipe.write_all(&last.rgba) {
                 failure = Some(e.into());
                 break;
@@ -316,6 +394,18 @@ mod tests {
         assert_eq!(*s.last().unwrap(), 1.0);
         // Faster than the frame rate still gives every token one whole frame.
         assert_eq!(schedule(0.01, 0.007, false), vec![1.0]);
+    }
+
+    #[test]
+    fn a_turn_is_once_around_and_loops() {
+        assert_eq!((turn_frames(12.0), turn_frames(0.0)), (360, 2));
+        assert_eq!(turn_angle(0, 360), 0.0);
+        assert!((turn_angle(90, 360) - std::f32::consts::FRAC_PI_2).abs() < 1e-6);
+        // The last frame is one step short of the first.
+        assert!((turn_angle(359, 360) + turn_angle(1, 360) - std::f32::consts::TAU).abs() < 1e-5);
+        assert_eq!(gif_path(Path::new("out/turn.mp4")), PathBuf::from("out/turn.gif"));
+        // Every frame of a turn is shown once, without fading.
+        assert_eq!(schedule(1.0 / FPS as f32, 0.0, false), vec![1.0]);
     }
 
     #[test]

@@ -102,6 +102,32 @@ impl App {
                     ui.close();
                     self.export_dialog.get_or_insert_default();
                 }
+                let turn = ui
+                    .add_enabled(
+                        self.doc.is_some() && self.settings.view.three_d() && self.video.is_none(),
+                        egui::Button::new("Export a turn as video…"),
+                    )
+                    .on_hover_text(
+                        "Turns the 3D view once around from where it is now and saves that as an MP4 file that \
+                         can be looped. The video shows the 3D view as it is, at the size it has in the window. \
+                         Esc cancels. Needs ffmpeg.",
+                    )
+                    .on_disabled_hover_text(
+                        "A turn is recorded of the 3D view: choose an arrangement in 3D or 3D columns.",
+                    );
+                if turn.clicked() {
+                    ui.close();
+                    self.turn_requested = true;
+                }
+                ui.horizontal(|ui| {
+                    ui.label("Turn takes");
+                    ui.add(egui::DragValue::new(&mut self.turn_seconds).range(1.0..=120.0).speed(0.5).suffix(" s"))
+                        .on_hover_text("How long the video of a turn is: longer turns more slowly.");
+                    ui.checkbox(&mut self.turn_gif, "GIF too").on_hover_text(
+                        "Also saves the turn as a GIF for a web page, beside the video and under the same name: \
+                         640 pixels wide, 15 frames a second, playing over and over.",
+                    );
+                });
                 ui.separator();
                 if ui.button("Quit").clicked() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -225,12 +251,17 @@ impl App {
                 if let Some(v) = &mut self.video {
                     if v.encoding() {
                         ui.spinner();
-                        ui.label("Writing the video…");
+                        ui.label(if v.turn.is_some() && self.turn_gif {
+                            "Writing the video and the GIF…"
+                        } else {
+                            "Writing the video…"
+                        });
                     } else {
                         if ui.small_button("Cancel").on_hover_text("Or press Esc").clicked() {
                             v.cancel();
                         }
-                        ui.label(format!("Recording video: token {} of {}", (v.token + 1).min(v.total), v.total));
+                        let what = if v.turn.is_some() { "frame" } else { "token" };
+                        ui.label(format!("Recording video: {what} {} of {}", (v.token + 1).min(v.total), v.total));
                     }
                     ui.separator();
                 }
