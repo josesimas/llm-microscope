@@ -110,6 +110,8 @@ JOBS = [
     job("nemotron-helix", "nemotron", "helix", "bluered", aggregate="rms", screenshot=True),
     job("minicpm-sphere", "minicpm", "sphere", "hot", aggregate="rms", screenshot=True),
     job("nemotron-sphere", "nemotron", "sphere", "bluered", aggregate="rms", screenshot=True),
+    job("minicpm-plant", "minicpm", "plant", "turbo", aggregate="rms", screenshot=True),
+    job("nemotron-plant", "nemotron", "plant", "bluered", aggregate="rms", screenshot=True),
     job("nemotron-physical", "nemotron", "physical", "grey", background="white"),
     # Medium models
     job("qwen36-27b-blocks", "qwen36-27b", "block-spirals", "turbo"),

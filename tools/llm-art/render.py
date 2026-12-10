@@ -40,7 +40,9 @@ def command(job, png):
     if job.get("columns"):
         args += ["--3d"]
     if job.get("screenshot"):
-        args += ["--screenshot", png, "--wait-build"]
+        # A plant is drawn from the discs of the blocks: the zoom levels of the tensors
+        # themselves are not all asked for, so there is no waiting for them.
+        args += ["--screenshot", png] + ([] if job["arrangement"] == "plant" else ["--wait-build"])
     else:
         args += ["--export", png, "--export-width", str(WIDTH)]
         if not job.get("window"):

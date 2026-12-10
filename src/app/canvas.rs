@@ -6,8 +6,9 @@ use egui::{
 };
 use llm_microscope::camera::Camera;
 use llm_microscope::decode::{DecodeKind, decode_range};
-use llm_microscope::layout::{Arrangement, Rect64};
+use llm_microscope::layout::{Arrangement, Fan, Rect64};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
+use llm_microscope::pyramid::disc;
 use llm_microscope::pyramid::{
     ALL, Geom, STORED_LEVEL, Scale, TILE, TensorStats, Tile, TileKey, View, ViewMode, WHOLE,
 };
@@ -201,17 +202,106 @@ impl TexEntry {
     }
 }
 
-fn paint_tile(painter: &egui::Painter, screen: Rect, uv: Rect, shown: &Shown) {
-    match shown.under {
-        Some((old, t)) => {
-            painter.image(old, screen, uv, Color32::WHITE);
-            // Smoothstep, so that the change neither starts nor ends abruptly.
-            let t = t * t * (3.0 - 2.0 * t);
-            painter.image(shown.id, screen, uv, Color32::from_white_alpha((t * 255.0) as u8));
+/// A tile of a disc that is drawn on a stem of a plant seen from above.
+struct Warp<'a> {
+    fan: &'a Fan,
+    /// The tile in the square of the disc in the layout.
+    world: Rect64,
+    to_screen: &'a dyn Fn((f64, f64)) -> Pos2,
+}
+
+impl Warp<'_> {
+    /// How far the nearest and the furthest place of the tile are from the middle of the disc.
+    fn reach(&self) -> (f64, f64) {
+        let (w, f) = (&self.world, self.fan);
+        let near = (w.x - f.cx).max(f.cx - w.right()).max(0.0).hypot((w.y - f.cy).max(f.cy - w.bottom()).max(0.0));
+        let far = (w.x - f.cx).abs().max((w.right() - f.cx).abs());
+        (near, far.hypot((w.y - f.cy).abs().max((w.bottom() - f.cy).abs())))
+    }
+
+    /// The rectangle around where the tile is drawn, or `None` for a tile beyond the disc.
+    fn bounds(&self) -> Option<Rect64> {
+        let (near, far) = self.reach();
+        let f = self.fan;
+        if near > f.radius {
+            return None;
+        }
+        let (a0, a1) = (f.along(near), f.along(far.min(f.radius)));
+        Some(llm_microscope::layout::around(f.edges(a0, a1, 8), f.wide(a1)))
+    }
+
+    /// The tile cut into small pieces, each drawn where the stem has it. The pieces end at the
+    /// middle of the disc and at the cut of its rings, so that none lies across them.
+    fn mesh(&self, id: TextureId, uv: Rect, tint: Color32) -> egui::Mesh {
+        let (w, f) = (&self.world, self.fan);
+        // Finer where the rings are small and turn within a few weights.
+        let (near, _) = self.reach();
+        let size = w.w.max(w.h);
+        let close = near < 1.5 * size;
+        let n = if close { 16 } else { 12 };
+        // Near the middle of the disc a few weights are a long way along the stem: there the
+        // pieces also end at the rings that lie at even steps along it.
+        let rings: Vec<f64> = (0..=16)
+            .filter(|_| close)
+            .flat_map(|i| {
+                let r = f.radius * (i as f64 / 16.0).powf((f.power + 1.0) / 2.0);
+                [-r, r]
+            })
+            .collect();
+        let lines = |from: f64, len: f64, middle: f64| {
+            let mut out: Vec<f64> = (0..=n).map(|i| from + len * i as f64 / n as f64).collect();
+            out.extend(rings.iter().map(|r| middle + r).filter(|&at| at > from && at < from + len));
+            out.sort_by(f64::total_cmp);
+            out.dedup();
+            out
+        };
+        let (xs, ys) = (lines(w.x, w.w, f.cx), lines(w.y, w.h, f.cy));
+        let row =
+            |y: f64, below: bool| -> Vec<Pos2> { xs.iter().map(|&x| (self.to_screen)(f.at(x, y, below))).collect() };
+        let u = |x: f64| uv.left() + ((x - w.x) / w.w) as f32 * uv.width();
+        let v = |y: f64| uv.top() + ((y - w.y) / w.h) as f32 * uv.height();
+        let outside = |x: f64, y: f64| (x - f.cx).hypot(y - f.cy) > f.radius;
+        let mut mesh = egui::Mesh::with_texture(id);
+        let mut top = row(ys[0], ys[0] == f.cy);
+        for j in 0..ys.len() - 1 {
+            let bottom = row(ys[j + 1], false);
+            for i in 0..xs.len() - 1 {
+                let (x0, x1, y0, y1) = (xs[i], xs[i + 1], ys[j], ys[j + 1]);
+                if outside(x0, y0) && outside(x1, y0) && outside(x0, y1) && outside(x1, y1) {
+                    continue;
+                }
+                let at = mesh.vertices.len() as u32;
+                for (pos, x, y) in
+                    [(top[i], x0, y0), (top[i + 1], x1, y0), (bottom[i], x0, y1), (bottom[i + 1], x1, y1)]
+                {
+                    mesh.vertices.push(egui::epaint::Vertex { pos, uv: pos2(u(x), v(y)), color: tint });
+                }
+                mesh.indices.extend_from_slice(&[at, at + 1, at + 2, at + 2, at + 1, at + 3]);
+            }
+            // The pieces under the cut go to the other edge of the stem.
+            top = if ys[j + 1] == f.cy { row(ys[j + 1], true) } else { bottom };
+        }
+        mesh
+    }
+}
+
+fn paint_tile(painter: &egui::Painter, screen: Rect, uv: Rect, shown: &Shown, warp: Option<&Warp>) {
+    let put = |id: TextureId, tint: Color32| match warp {
+        Some(warp) => {
+            painter.add(egui::Shape::mesh(warp.mesh(id, uv, tint)));
         }
         None => {
-            painter.image(shown.id, screen, uv, Color32::WHITE);
+            painter.image(id, screen, uv, tint);
         }
+    };
+    match shown.under {
+        Some((old, t)) => {
+            put(old, Color32::WHITE);
+            // Smoothstep, so that the change neither starts nor ends abruptly.
+            let t = t * t * (3.0 - 2.0 * t);
+            put(shown.id, Color32::from_white_alpha((t * 255.0) as u8));
+        }
+        None => put(shown.id, Color32::WHITE),
     }
 }
 
@@ -531,6 +621,7 @@ impl Canvas {
         // ---- tiles ---------------------------------------------------------------------------
         let tensor_back = settings.background.under_tensors();
         let visible = self.camera.visible(vw, vh);
+        let visible_all = visible;
         let focus = response.hover_pos().unwrap_or(rect.center());
         let mut wanted: Vec<(f32, TileKey)> = Vec::new();
         let mut wanted_views: Vec<View> = Vec::new();
@@ -539,13 +630,30 @@ impl Canvas {
         let ctx = ui.ctx().clone();
         let mut labels: Vec<(u32, Rect)> = Vec::new();
 
-        for group in &doc.layout.groups {
-            if !group.rect.intersects(&visible) {
+        // The stems of a plant seen from above lie over its base, so the base is drawn first.
+        let fan_of = |index: usize| doc.layout.fans.get(index).copied().flatten();
+        let mut order: Vec<usize> = (0..doc.layout.groups.len()).collect();
+        order.sort_by_key(|&index| fan_of(index).is_some());
+        let mut stems: Vec<(usize, Fan)> = Vec::new();
+        let centre = rect.center();
+        let camera = self.camera;
+        let to_screen = move |(x, y): (f64, f64)| {
+            let (sx, sy) = camera.to_screen(x, y);
+            pos2(centre.x + sx as f32, centre.y + sy as f32)
+        };
+
+        for index in order {
+            let group = &doc.layout.groups[index];
+            let fan = fan_of(index);
+            if !fan.map_or(group.rect, |f| f.bounds()).intersects(&visible) {
                 continue;
+            }
+            if let Some(fan) = fan {
+                stems.push((index, fan));
             }
             for &tensor in &group.tensors {
                 let Some(wr) = doc.layout.rect(tensor) else { continue };
-                if !wr.intersects(&visible) {
+                if fan.is_none() && !wr.intersects(&visible) {
                     continue;
                 }
                 let meta = doc.model.tensors.get(tensor as usize);
@@ -554,10 +662,12 @@ impl Canvas {
                     continue;
                 }
                 let bands = doc.layout.bands_of(tensor);
-                for band in bands {
-                    painter.rect_filled(self.world_rect_to_screen(&band.rect), 0.0, tensor_back);
+                if fan.is_none() {
+                    for band in bands {
+                        painter.rect_filled(self.world_rect_to_screen(&band.rect), 0.0, tensor_back);
+                    }
+                    labels.push((tensor, sr));
                 }
-                labels.push((tensor, sr));
                 if let Some(meta) = meta {
                     if !meta.drawable() {
                         paint_unsupported(&painter, sr, &format!("{}: not supported", meta.dtype.name()));
@@ -613,11 +723,15 @@ impl Canvas {
                 let (nx, ny) = geom.tiles(level);
                 for band in bands {
                     let wr = band.rect;
-                    if !wr.intersects(&visible) {
+                    if fan.is_none() && !wr.intersects(&visible) {
                         continue;
                     }
-                    // A band shows rows `row0 ..` of the tensor; tiles are clipped to it.
-                    let painter = painter.with_clip_rect(self.world_rect_to_screen(&wr).intersect(rect));
+                    // A band shows rows `row0 ..` of the tensor; tiles are clipped to it. A stem
+                    // is drawn elsewhere than its disc lies, so any of its tiles may be in view.
+                    let seen = if fan.is_some() { wr } else { visible };
+                    let visible = &seen;
+                    let clip = if fan.is_some() { rect } else { self.world_rect_to_screen(&wr).intersect(rect) };
+                    let painter = painter.with_clip_rect(clip);
                     let origin_y = wr.y - band.row0 as f64;
                     let top = visible.y.max(wr.y) - origin_y;
                     let bottom = visible.bottom().min(wr.bottom()) - origin_y;
@@ -636,6 +750,11 @@ impl Canvas {
                                 h: h as f64 * texel_h,
                             };
                             let screen = self.world_rect_to_screen(&world);
+                            let warp = fan.as_ref().map(|fan| Warp { fan, world, to_screen: &to_screen });
+                            let warp = warp.as_ref();
+                            if warp.is_some_and(|w| w.bounds().is_none_or(|b| !b.intersects(&visible_all))) {
+                                continue;
+                            }
                             let full_uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                             let mut drawn = false;
                             if let Some(stats) = &stats
@@ -652,7 +771,7 @@ impl Canvas {
                                     &mut budget,
                                 )
                             {
-                                paint_tile(&painter, screen, full_uv, &shown);
+                                paint_tile(&painter, screen, full_uv, &shown, warp);
                                 info.drawn_tiles += 1;
                                 info.preview_tiles += shown.preview as usize;
                                 drawn = true;
@@ -664,7 +783,7 @@ impl Canvas {
                                 let key = TexKey { tensor, display: mapping.display, level, tx, ty };
                                 let (frame, fade) = (self.frame, self.fade);
                                 if let Some(e) = self.textures.get_mut(&key) {
-                                    paint_tile(&painter, screen, full_uv, &e.shown(frame, fade, &ctx));
+                                    paint_tile(&painter, screen, full_uv, &e.shown(frame, fade, &ctx), warp);
                                     drawn = true;
                                 }
                             }
@@ -711,7 +830,7 @@ impl Canvas {
                                     let u1 = u0 + w as f32 / scale / aw as f32;
                                     let v1 = v0 + h as f32 / scale / ah as f32;
                                     let uv = Rect::from_min_max(pos2(u0, v0), pos2(u1.min(1.0), v1.min(1.0)));
-                                    paint_tile(&painter, screen, uv, &shown);
+                                    paint_tile(&painter, screen, uv, &shown, warp);
                                     break;
                                 }
                             }
@@ -719,11 +838,12 @@ impl Canvas {
                     }
 
                     if settings.values
+                        && fan.is_none()
                         && self.camera.zoom >= VALUE_TEXT_ZOOM
                         && views.len() == 1
                         && let Some(stats) = &stats
                     {
-                        self.paint_values(&painter, doc, mapping, stats, views[0], &geom, &wr, band.row0, &visible);
+                        self.paint_values(&painter, doc, mapping, stats, views[0], &geom, &wr, band.row0, visible);
                     }
                 }
             }
@@ -781,6 +901,19 @@ impl Canvas {
                         open = Some((what, bg.center_bottom()));
                     }
                 }
+            }
+        }
+        // The edge of each stem of a plant seen from above.
+        if settings.outlines {
+            for (index, fan) in &stems {
+                let edge = |part: f64| {
+                    (0..=48)
+                        .map(move |i| i as f64 / 48.0)
+                        .map(move |along| to_screen(fan.place(along, part * fan.wide(along))))
+                };
+                let line: Vec<Pos2> = edge(-0.5).chain(edge(0.5).rev()).collect();
+                let colour = if hovered == Some(disc(*index)) { OUTLINE_HOVER } else { OUTLINE };
+                painter.add(egui::Shape::closed_line(line, Stroke::new(1.0, colour)));
             }
         }
         if settings.labels {

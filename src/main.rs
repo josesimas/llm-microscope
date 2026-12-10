@@ -27,7 +27,7 @@ Usage: llm-microscope [FILE] [options]
   --background NAME    dark | white | sweep
   --arrangement NAME   logical | physical | sorted | square | round | square-inverse |
                        round-inverse | stacked | square-3d | round-3d | helix |
-                       sphere | block-spirals | plant
+                       sphere | block-spirals | plant-2d | plant
   --explain NAME       open the explanation of a block or tensor, for example blk.12
   --analysis TAB       open the Analysis window: lens | profile | trace | rows | singular | map
   --find TEXT          with --analysis map: the token to look up

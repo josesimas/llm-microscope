@@ -187,10 +187,17 @@ impl Doc {
                     .to_string(),
             ),
             // The disc of a group is explained as the group it is made of.
-            Arrangement::BlockSpirals => {
+            Arrangement::BlockSpirals | Arrangement::PlantFlat => {
                 let (title, text) = llm_microscope::explain::explain(&self.model, self.logical.groups.get(index)?);
-                let how = "Here all its weights are wound into one round spiral, in the order of the file: the first \
-                           in the middle, the last at the rim. Point at a weight to see which tensor it belongs to.";
+                let how = if self.layout.fans.get(index).is_some_and(Option::is_some) {
+                    "Here it is one stem of the plant, seen from above and bent like the water of a turning sprinkler. All its weights are wound into one round \
+                     spiral in the order of the file, and the spiral is drawn out along the stem: the first weights \
+                     are at the root in the middle of the base, the last at the wide end, and each turn of the \
+                     spiral lies across the stem. Point at a weight to see which tensor it belongs to."
+                } else {
+                    "Here all its weights are wound into one round spiral, in the order of the file: the first in \
+                     the middle, the last at the rim. Point at a weight to see which tensor it belongs to."
+                };
                 (title, format!("{text}\n\n{how}"))
             }
             // The base and the stems of a plant are explained as the groups they are made of.

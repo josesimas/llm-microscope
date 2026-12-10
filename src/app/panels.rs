@@ -667,6 +667,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "All tensors in the order of the file on one ribbon, coiled around a cylinder like a spring: the first weight of the file is at the top, and the ribbon winds downwards with space between its turns. Drawn in 3D.",
                 "All tensors in the order of the file, wrapped around a sphere: the first weight of the file is at the top pole and the last at the bottom one, and every weight has the same share of the surface. Drawn in 3D.",
                 "The groups of the logical arrangement, each as one disc: all the weights of a block in the order of the file, wound into a round spiral.",
+                "The plant seen from above, drawn flat: the largest block is a round spiral in the middle, and every other block is a stem that starts thin at its middle, runs out to its own side and spreads at its end, bending around the middle as the water of a turning sprinkler does.",
                 "The round spirals of the blocks as a plant: the largest block is the base, a slice off the top of a sphere, and every other block is a tight helix around a thin stem that grows from the top of the base, bends over to its own side and widens towards its end. Drawn in 3D.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {

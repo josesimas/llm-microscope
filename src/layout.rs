@@ -86,6 +86,10 @@ pub struct Layout {
     /// Which of the discs of the groups is the base of a plant and how the others grow out of
     /// it as stems, where that is what is drawn. `None` in every other arrangement.
     pub plant: Option<Plant>,
+    /// How the disc of each group is drawn as a stem of a plant seen from above, where that is
+    /// what is laid out: the disc of a group without one, the base, is drawn as it is. Empty in
+    /// every other arrangement.
+    pub fans: Vec<Option<Fan>>,
 }
 
 /// How far from upright the end of the outermost stem of a plant has turned: past level, so
@@ -100,6 +104,132 @@ const STEM_ROOM: f64 = 0.26;
 pub const STEM_ROOT: f64 = 0.06;
 /// The angle from one stem to the next around the plant: the golden angle, as leaves have it.
 const STEM_TURN: f64 = 2.399_963_229_728_653;
+
+/// How wide a stem seen from above is at its root, as a part of how wide it is at its end.
+const FAN_ROOT: f64 = 0.04;
+/// How wide a stem seen from above is at its end, as a part of the side of its disc.
+const FAN_WIDE: f64 = 0.92;
+/// How long the part of a stem seen from above is that spreads out, in sides of its disc.
+const FAN_SPREAD: f64 = 1.2;
+/// How far the stems of a plant seen from above turn around its middle on the way to the end
+/// of the longest one, in radians.
+const FAN_SWIRL: f64 = 1.9;
+
+/// A disc drawn as a stem of a plant seen from above: it starts thin at the middle of the base,
+/// runs to its own side and spreads out at its end, and it bends around the middle on the way,
+/// as the water of a sprinkler that turns does. All stems bend alike, so they do not cross.
+/// The middle of the disc is the root, each ring of it lies across the stem, further out for a
+/// larger ring, and the ring is cut open at the side of its disc that faces left.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fan {
+    /// Where the stem starts: the middle of the base.
+    pub x: f64,
+    pub y: f64,
+    /// The direction it would run in if it were straight, as cosine and sine: the one from the
+    /// root to the middle of its end.
+    pub dir: (f64, f64),
+    /// How much further round the middle of the base it is drawn for each weight further out,
+    /// in radians.
+    pub swirl: f64,
+    pub length: f64,
+    /// How wide it is at its end.
+    pub width: f64,
+    /// How late it spreads out: its width grows as this power of the way along it.
+    pub power: f64,
+    /// The middle of its disc in the layout, and the radius of the disc.
+    pub cx: f64,
+    pub cy: f64,
+    pub radius: f64,
+}
+
+impl Fan {
+    /// The stem of the disc in the square `rect` that starts at `(x, y)` and ends `length` away
+    /// in the direction `dir`.
+    fn new(rect: &Rect64, (x, y): (f64, f64), dir: (f64, f64), length: f64) -> Fan {
+        let spread = (FAN_SPREAD * rect.w / length).min(0.99);
+        // A quarter of the full width where the part that spreads out starts.
+        let power = (0.25f64.ln() / (1.0 - spread).ln()).clamp(2.0, 12.0);
+        let (cx, cy) = (rect.x + rect.w / 2.0, rect.y + rect.h / 2.0);
+        Fan { x, y, dir, swirl: 0.0, length, width: FAN_WIDE * rect.w, power, cx, cy, radius: rect.w / 2.0 }
+    }
+
+    /// How wide the stem is, `along` of the way from its root to its end.
+    pub fn wide(&self, along: f64) -> f64 {
+        self.width * (FAN_ROOT + (1.0 - FAN_ROOT) * along.powf(self.power))
+    }
+
+    /// How far along the stem the ring of the disc with radius `r` lies, 0 to 1: so that a
+    /// part of the stem holds about as many weights as its area.
+    pub fn along(&self, r: f64) -> f64 {
+        (r / self.radius).powf(2.0 / (self.power + 1.0))
+    }
+
+    /// The point `along` of the way from the root to the end and `side` beside the middle of
+    /// the stem. The stem is bent by turning every point around the root, more the further out
+    /// it is, and so that the middle of the disc's square stays where it is.
+    pub fn place(&self, along: f64, side: f64) -> (f64, f64) {
+        let far = self.length * along;
+        let (dx, dy) = (self.dir.0 * far - self.dir.1 * side, self.dir.1 * far + self.dir.0 * side);
+        let (sin, cos) = self.turned(far.hypot(side)).sin_cos();
+        (self.x + dx * cos - dy * sin, self.y + dx * sin + dy * cos)
+    }
+
+    /// How far round the root a point at a distance from it is turned.
+    fn turned(&self, far: f64) -> f64 {
+        self.swirl * (far - (self.length - self.radius))
+    }
+
+    /// Where a place of the disc is drawn. A place on the cut is drawn at the edge of the stem
+    /// that the half of the disc `below` the cut goes to, or at the other one.
+    pub fn at(&self, x: f64, y: f64, below: bool) -> (f64, f64) {
+        let (dx, dy) = (x - self.cx, y - self.cy);
+        let along = self.along(dx.hypot(dy));
+        let turn = match dy == 0.0 && dx < 0.0 {
+            true if below => std::f64::consts::PI,
+            true => -std::f64::consts::PI,
+            false => dy.atan2(dx),
+        };
+        self.place(along, turn / std::f64::consts::TAU * self.wide(along))
+    }
+
+    /// The place of the disc that is drawn at a point, if the stem covers it.
+    pub fn back(&self, x: f64, y: f64) -> Option<(f64, f64)> {
+        let (dx, dy) = (x - self.x, y - self.y);
+        let (sin, cos) = (-self.turned(dx.hypot(dy))).sin_cos();
+        let (dx, dy) = (dx * cos - dy * sin, dx * sin + dy * cos);
+        let (far, side) = (dx * self.dir.0 + dy * self.dir.1, dy * self.dir.0 - dx * self.dir.1);
+        let along = far / self.length;
+        let part = side / self.wide(along.clamp(0.0, 1.0));
+        if !(0.0..=1.0).contains(&along) || part.abs() > 0.5 {
+            return None;
+        }
+        let r = self.radius * along.powf((self.power + 1.0) / 2.0);
+        let (sin, cos) = (part * std::f64::consts::TAU).sin_cos();
+        Some((self.cx + r * cos, self.cy + r * sin))
+    }
+
+    /// Points along the two edges of the stem between two places along it.
+    pub fn edges(&self, from: f64, to: f64, steps: usize) -> impl Iterator<Item = (f64, f64)> + '_ {
+        (0..=steps).flat_map(move |i| {
+            let along = from + (to - from) * i as f64 / steps as f64;
+            [-0.5, 0.5].map(|part| self.place(along, part * self.wide(along)))
+        })
+    }
+
+    /// A rectangle around the stem.
+    pub fn bounds(&self) -> Rect64 {
+        around(self.edges(0.0, 1.0, 48), self.width * 0.02)
+    }
+}
+
+/// The rectangle around some points, with a margin.
+pub fn around(points: impl Iterator<Item = (f64, f64)>, margin: f64) -> Rect64 {
+    let (mut x0, mut y0, mut x1, mut y1) = (f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for (x, y) in points {
+        (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+    }
+    Rect64 { x: x0 - margin, y: y0 - margin, w: x1 - x0 + 2.0 * margin, h: y1 - y0 + 2.0 * margin }
+}
 
 /// The discs of the groups as a plant: the largest is its base, a slice off the top of a
 /// sphere, and every other one is a stem that grows from the top of the base.
@@ -525,6 +655,10 @@ pub enum Arrangement {
     Sphere,
     /// The groups of the logical arrangement, the weights of each wound into a round spiral.
     BlockSpirals,
+    /// As [`Arrangement::BlockSpirals`], set out as a plant seen from above: the largest disc
+    /// is in the middle and the others stand around it, each further round than the one
+    /// before.
+    PlantFlat,
     /// As [`Arrangement::BlockSpirals`], grown into a plant: the largest disc is the base, and
     /// every other one is a tight helix around a stem that grows from its middle. Only drawn
     /// in 3D.
@@ -532,7 +666,7 @@ pub enum Arrangement {
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 14] = [
+    pub const ALL: [Arrangement; 15] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -546,6 +680,7 @@ impl Arrangement {
         Arrangement::Coil,
         Arrangement::Sphere,
         Arrangement::BlockSpirals,
+        Arrangement::PlantFlat,
         Arrangement::Plant,
     ];
 
@@ -565,6 +700,7 @@ impl Arrangement {
             "helix" => Arrangement::Coil,
             "sphere" => Arrangement::Sphere,
             "block-spirals" => Arrangement::BlockSpirals,
+            "plant-2d" => Arrangement::PlantFlat,
             "plant" => Arrangement::Plant,
             _ => return None,
         })
@@ -598,6 +734,7 @@ impl Arrangement {
             Arrangement::Coil => "Helix (3D)",
             Arrangement::Sphere => "Sphere (3D)",
             Arrangement::BlockSpirals => "Round spiral per block",
+            Arrangement::PlantFlat => "Plant",
             Arrangement::Plant => "Plant (3D)",
         }
     }
@@ -672,6 +809,13 @@ impl Layout {
 
     /// The tensor, row and column under a world position.
     pub fn hit(&self, x: f64, y: f64) -> Option<(u32, u64, u64)> {
+        // The stems of a plant seen from above lie over each other and over the base: the last
+        // drawn is the one that is seen.
+        for (index, fan) in self.fans.iter().enumerate().rev() {
+            if let Some((x, y)) = fan.as_ref().and_then(|f| f.back(x, y)) {
+                return self.hit_in(disc(index), x, y);
+            }
+        }
         self.hit_in(self.tensor_at(x, y)?, x, y)
     }
 }
@@ -911,6 +1055,80 @@ fn block_spirals(model: &Model) -> Layout {
     }
 }
 
+/// The discs of the groups as a plant seen from above: the largest is the base in the middle,
+/// and every other one is a stem that starts at the middle of the base and spreads out at its
+/// end. The ends are set as the seeds of a sunflower are, each a golden angle further round
+/// than the one before and as close to the base as the ones placed before it allow. The
+/// square of a disc in the layout is where its stem ends.
+fn plant_flat(model: &Model) -> Layout {
+    let mut out = block_spirals(model);
+    let side = |d: &Option<Band>| d.map_or(0.0, |b| b.rect.w);
+    let Some(base) = (0..out.discs.len()).rev().max_by(|&a, &b| side(&out.discs[a]).total_cmp(&side(&out.discs[b])))
+    else {
+        return out;
+    };
+    if side(&out.discs[base]) == 0.0 {
+        return out;
+    }
+    let sides: Vec<f64> = out.discs.iter().map(side).collect();
+    let small = sides.iter().copied().filter(|&s| s > 0.0).fold(f64::INFINITY, f64::min);
+    // The space kept between two discs, and how far a disc is moved outwards at a time.
+    let (gap, step) = ((0.12 * small).ceil(), (small / 16.0).max(1.0));
+    // The middle of every disc placed so far, and its side.
+    let mut placed: Vec<(f64, f64, f64)> = vec![(0.0, 0.0, sides[base])];
+    let mut middles = vec![None; sides.len()];
+    middles[base] = Some((0.0, 0.0));
+    for index in (0..sides.len()).filter(|&i| i != base && sides[i] > 0.0) {
+        let (sin, cos) = ((placed.len() - 1) as f64 * STEM_TURN).sin_cos();
+        let mut far = (sides[base] + sides[index]) / 2.0 / sin.abs().max(cos.abs()) * 0.5;
+        let at = loop {
+            // At whole weights, so that the weights of all discs lie on one grid.
+            let (x, y) = ((far * cos).round(), (far * sin).round());
+            let free = placed.iter().all(|&(px, py, ps)| {
+                let room = (ps + sides[index]) / 2.0 + gap;
+                (x - px).abs() >= room || (y - py).abs() >= room
+            });
+            if free {
+                break (x, y);
+            }
+            far += step;
+        };
+        placed.push((at.0, at.1, sides[index]));
+        middles[index] = Some(at);
+    }
+    // The stems, from the middle of the base to the far side of where each ends.
+    let mut fans = vec![None; sides.len()];
+    let mut around = Rect64 { x: -sides[base] / 2.0, y: -sides[base] / 2.0, w: sides[base], h: sides[base] };
+    for (index, middle) in middles.iter().enumerate().filter(|&(i, _)| i != base) {
+        let Some((x, y)) = *middle else { continue };
+        let (far, s) = (x.hypot(y), sides[index]);
+        let square = Rect64 { x: x - s / 2.0, y: y - s / 2.0, w: s, h: s };
+        around = around.union(&square);
+        fans[index] = Some(Fan::new(&square, (0.0, 0.0), (x / far, y / far), far + s / 2.0));
+    }
+    // All bend alike: as far round at the end of the longest as a sprinkler's water does.
+    let longest = fans.iter().flatten().map(|f| f.length).fold(1.0, f64::max);
+    for fan in fans.iter_mut().flatten() {
+        fan.swirl = FAN_SWIRL / longest;
+        around = around.union(&fan.bounds());
+    }
+    // Moved so that the corner of it all is where the layout starts, at whole weights.
+    let corner = ((around.x + 0.5).floor() - 0.5, (around.y + 0.5).floor() - 0.5);
+    for (index, middle) in middles.iter().enumerate() {
+        let (Some((x, y)), Some(disc)) = (middle, out.discs[index].as_mut()) else { continue };
+        let half = sides[index] / 2.0;
+        disc.rect = Rect64 { x: x - half - corner.0, y: y - half - corner.1, ..disc.rect };
+        out.groups[index].rect = disc.rect;
+        if let Some(fan) = fans[index].as_mut() {
+            (fan.x, fan.y, fan.cx, fan.cy) = (-corner.0, -corner.1, x - corner.0, y - corner.1);
+        }
+    }
+    out.bounds =
+        Rect64 { x: 0.0, y: 0.0, w: (around.right() - corner.0).ceil(), h: (around.bottom() - corner.1).ceil() };
+    out.fans = fans;
+    out
+}
+
 /// The discs of the groups grown into a plant: the largest is the base, and the others are
 /// stems that start at its middle, the first upright and each next one bent over further to
 /// another side, as the seeds of a sunflower are set.
@@ -1056,6 +1274,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
         Arrangement::Logical => layout(model),
         Arrangement::Stacked => stacked(model),
         Arrangement::BlockSpirals => block_spirals(model),
+        Arrangement::PlantFlat => plant_flat(model),
         Arrangement::Plant => plant(model),
         Arrangement::Physical | Arrangement::Coil | Arrangement::Sphere => {
             // In the order of the file. Every tensor starts a new row, so the last row of
@@ -1451,6 +1670,7 @@ mod tests {
             "helix",
             "sphere",
             "block-spirals",
+            "plant-2d",
             "plant",
         ];
         let found: Vec<Arrangement> = names.iter().filter_map(|n| Arrangement::named(n)).collect();
@@ -1590,6 +1810,79 @@ mod tests {
         // A model of one group is only a base.
         let alone = arrange(&super::tests::model(&[("token_embd.weight", [100, 64])]), Arrangement::Plant);
         assert_eq!(alone.plant.as_ref().map(|p| (p.base, p.stems.clone())), Some((0, vec![None])));
+    }
+
+    #[test]
+    fn a_plant_seen_from_above_is_the_largest_disc_with_the_others_around_it() {
+        let mut names = vec![("token_embd.weight".to_string(), [2000, 64])];
+        names.extend((0..20).map(|b| (format!("blk.{b}.attn_q.weight"), [64 + 8 * b, 64])));
+        let names: Vec<(&str, [u64; 2])> = names.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let model = model(&names);
+        let (rows, plant) = (arrange(&model, Arrangement::BlockSpirals), arrange(&model, Arrangement::PlantFlat));
+        assert_eq!(
+            (Arrangement::PlantFlat.label(), Arrangement::named("plant-2d")),
+            ("Plant", Some(Arrangement::PlantFlat))
+        );
+        // A flat arrangement of the same discs, each of the same size, at other places.
+        assert!(!plant.only_3d() && plant.plant.is_none() && rows.fans.is_empty());
+        assert_eq!((plant.fans.iter().flatten().count(), plant.fans[0], plant.groups.len()), (20, None, 21));
+        let rects: Vec<Rect64> = plant.groups.iter().map(|g| g.rect).collect();
+        for (index, r) in rects.iter().enumerate() {
+            let was = rows.groups[index].rect;
+            assert_eq!((r.w, r.h, plant.rect(disc(index))), (was.w, was.h, Some(*r)));
+            assert_eq!((r.x.fract(), r.y.fract(), plant.groups[index].tensors.clone()), (0.0, 0.0, vec![disc(index)]));
+            assert!(rects[index + 1..].iter().all(|b| !r.intersects(b)), "{index}");
+            assert!(r.x >= 0.0 && r.y >= 0.0 && r.right() <= plant.bounds.w && r.bottom() <= plant.bounds.h);
+        }
+        // The others stand all around the largest, close to it, each to another side.
+        let middle = |r: &Rect64| (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let (cx, cy) = middle(&rects[0]);
+        let around: Vec<(f64, f64)> = rects[1..].iter().map(|r| (middle(r).0 - cx, middle(r).1 - cy)).collect();
+        for quarter in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+            assert!(around.iter().any(|&(x, y)| x * quarter.0 > 0.0 && y * quarter.1 > 0.0));
+        }
+        assert!(around.iter().all(|&(x, y)| x.hypot(y) < 3.0 * rects[0].w));
+        let turn = |a: (f64, f64), b: (f64, f64)| (b.1.atan2(b.0) - a.1.atan2(a.0)).rem_euclid(std::f64::consts::TAU);
+        assert!(around.windows(2).all(|w| (turn(w[0], w[1]) - STEM_TURN).abs() < 0.2));
+        // A model of one group is only that disc.
+        let alone = arrange(&super::tests::model(&[("token_embd.weight", [100, 64])]), Arrangement::PlantFlat);
+        assert_eq!((alone.fans.clone(), alone.groups.len(), alone.bounds), (vec![None], 1, alone.groups[0].rect));
+        // Every other disc is drawn as a stem from the middle of the largest to its own square.
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) < 1e-6;
+        for (index, fan) in plant.fans.iter().enumerate().skip(1) {
+            let (fan, r) = (fan.unwrap(), rects[index]);
+            assert!(near((fan.x, fan.y), (cx, cy)) && near((fan.cx, fan.cy), middle(&r)));
+            let b = fan.bounds();
+            assert!(b.x >= 0.0 && b.y >= 0.0 && b.right() <= plant.bounds.w && b.bottom() <= plant.bounds.h);
+            // The middle of the disc is the root, its rim the wide end, and the rings are cut
+            // open at the left: the two sides of the cut are the two edges of the stem.
+            let end = fan.place(1.0, 0.0);
+            assert!(
+                near(fan.at(fan.cx, fan.cy, false), (cx, cy)) && near(fan.at(fan.cx + fan.radius, fan.cy, false), end)
+            );
+            let (up, down) = (fan.at(fan.cx - fan.radius, fan.cy, false), fan.at(fan.cx - fan.radius, fan.cy, true));
+            assert!(((up.0 - down.0).hypot(up.1 - down.1) - fan.width).abs() < 1e-6);
+            assert!(fan.wide(1.0) == fan.width && fan.wide(0.0) == FAN_ROOT * fan.width && fan.power >= 2.0);
+            // A place of the disc is found again where it is drawn.
+            for place in
+                [(fan.cx + 3.0, fan.cy + 2.0), (fan.cx - 5.0, fan.cy - 1.0), (fan.cx, fan.cy + fan.radius - 1.0)]
+            {
+                let at = fan.at(place.0, place.1, false);
+                assert!(near(fan.back(at.0, at.1).unwrap(), place));
+            }
+            let beyond = fan.place(1.01, 0.0);
+            assert_eq!(fan.back(beyond.0, beyond.1), None);
+            // It bends: its end is not straight out from its root, but the middle of its disc is.
+            let straight = (fan.x + fan.dir.0 * fan.length, fan.y + fan.dir.1 * fan.length);
+            assert!(!near(end, straight) && near(fan.place(1.0 - fan.radius / fan.length, 0.0), middle(&r)));
+        }
+        // The last stem lies over the others: its end is its own disc, its root too.
+        let last = plant.fans[20].unwrap();
+        let end = last.at(last.cx + last.radius - 0.5, last.cy + 0.5, false);
+        assert_eq!(plant.hit(end.0, end.1).map(|h| h.0), Some(disc(20)));
+        let root = last.place(1.0 / last.length, 0.0);
+        assert_eq!(plant.hit(root.0, root.1).map(|h| h.0), Some(disc(20)));
+        assert_eq!(plant.hit(1.0, 1.0), None);
     }
 
     #[test]

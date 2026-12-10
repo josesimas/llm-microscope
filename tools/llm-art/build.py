@@ -25,7 +25,7 @@ ARRANGEMENT = {
     "logical": "Logical", "physical": "Physical", "sorted": "Sorted by value", "square": "Square spiral",
     "round": "Round spiral", "square-inverse": "Square spiral, inverse", "round-inverse": "Round spiral, inverse",
     "stacked": "Stacked (3D)", "helix": "Helix (3D)", "sphere": "Sphere (3D)", "block-spirals": "Round spiral per block",
-    "plant": "Plant (3D)",
+    "plant": "Plant (3D)", "plant-2d": "Plant",
 }
 DISPLAY = {"values": "Weight values", "rgb": "Weight values", "codes": "Quantization codes",
            "steps": "Quantization steps", "diff": "Difference"}
@@ -50,6 +50,7 @@ ABOUT = {
     "round-inverse": "A round spiral that starts at the end of the file and winds outwards towards its beginning.",
     "stacked": "The tensors stacked in the order the model uses them, one plate each.",
     "block-spirals": "One round spiral for each block of the model.",
+    "plant-2d": "The largest block in the middle, and every other block a stem that bends out from it like the water of a turning sprinkler.",
     "plant": "The largest block as the base, and every other block a tight helix around a stem that grows from it.",
     "sphere": "Every weight in file order on the surface of a ball, the start of the file at the top pole.",
     "helix": "Every weight in file order on one ribbon, coiled round a cylinder from the top down.",
@@ -98,6 +99,8 @@ SECTIONS = [
          ("nemotron-helix", ""),
          ("minicpm-sphere", ""),
          ("nemotron-sphere", ""),
+         ("minicpm-plant", ""),
+         ("nemotron-plant", ""),
          ("qwen38-27b-square-hot", ""),
          ("qwen38-27b-square", ""),
          ("qwen35-35b-round", ""),
