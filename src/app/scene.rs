@@ -9,7 +9,7 @@ use super::Doc;
 use super::canvas::{Canvas, Explained, FrameInfo, ViewSettings, activation, views_for};
 use eframe::egui_wgpu::{self, wgpu};
 use egui::{Color32, FontId, Rect, Sense, pos2, vec2};
-use llm_microscope::layout::{Coil, Helix, Sphere};
+use llm_microscope::layout::{Coil, Helix, Plant, Sphere, Stem};
 use llm_microscope::mapping::{Colormap, Display, Highlight, Mapping, Scope};
 use llm_microscope::pyramid::{STORED_LEVEL, TILE, TensorStats, Tile, TileKey, View, WHOLE};
 use std::collections::HashMap;
@@ -29,6 +29,9 @@ const COIL_PX: f64 = 2.0;
 const COIL_RELIEF: f64 = 0.1;
 /// How far a column of height 1 stands out from a sphere at most, as a part of its radius.
 const SPHERE_RELIEF: f64 = 0.015;
+/// How far a column of height 1 stands out from a stem of a plant at most, as a part of the
+/// radius of the thinnest stem at its end.
+const STEM_RELIEF: f64 = 0.12;
 /// The ground drawn reaches this many times further than the flat view would show.
 const REACH: f64 = 1.8;
 /// Tiles turned into columns per frame at most, to keep the view moving.
@@ -40,6 +43,9 @@ const COLOUR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8UnormSrgb;
 const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
 const SHADER: &str = r#"
+// How thick a stem of a plant is at its root, as a part of how thick it is at its end. The same
+// as `STEM_ROOT` of the layout.
+const STEM_ROOT: f32 = 0.06;
 struct Globals {
     view_proj: mat4x4<f32>,
     // x: world height of a column of height 1. w: 1 when columns are drawn as lines, and then
@@ -52,6 +58,7 @@ struct Globals {
     // the cylinder the point the camera looks at is.
     // Where they are wrapped around a sphere, y is 4. x: the radius of the sphere. z: how far
     // below its surface the point the camera looks at is.
+    // Where they are a plant, y is 5. x: the radius of the sphere that its base is a slice of.
     helix: vec4<f32>,
     // x: how far from the axis of a coiled ribbon the camera is, along the ground.
     coil: vec4<f32>,
@@ -60,6 +67,10 @@ struct Globals {
     sphere: vec4<f32>,
     // The direction that is up on the screen.
     up: vec4<f32>,
+    // Where the middle of the base of a plant is, from the point the camera looks at.
+    plant: vec4<f32>,
+    // Where the camera is, from the point it looks at.
+    eye: vec4<f32>,
 };
 struct TileInfo {
     // Corner of the tile relative to the point the camera looks at.
@@ -82,7 +93,16 @@ struct TileInfo {
     // adds to the former and one row to the latter. lift.x, y: how far the tile starts from the
     // top pole and from the bottom one, as parts of the axis. lift.z, w: how far around and
     // down the tile may reach.
+    //
+    // A tile of a stem of a plant is placed otherwise once more. origin.x: the side the stem
+    // bends over to, as an angle around the plant. lift.z, w: the corner of the tile relative
+    // to the middle of the disc that is wound around the stem.
     lift: vec4<f32>,
+    // For a tile of a stem of a plant. x: the turns the helix makes from the root to the end.
+    // y: the length of the stem. z: its radius at the end. w: how far from upright its end has
+    // turned. All 0 for every other tile, also for those of the base of a plant: of such a
+    // tile lift.z, w is the corner relative to the middle of the disc of the base.
+    stem: vec4<f32>,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var<uniform> tile: TileInfo;
@@ -141,7 +161,8 @@ fn vs(
 ) -> Out {
     let line = globals.params.w > 0.5;
     let coiled = globals.helix.y > 2.5 && globals.helix.y < 3.5;
-    let wrapped = globals.helix.y > 3.5;
+    let wrapped = globals.helix.y > 3.5 && globals.helix.y < 4.5;
+    let stemmed = globals.helix.y > 4.5 && tile.stem.x > 0.0;
     var ground = tile.lift.x;
     var lit = 1.0;
     if globals.helix.y > 0.5 && globals.helix.y < 2.5 {
@@ -220,6 +241,54 @@ fn vs(
         // every side.
         let facing = dot(vec3<f32>(sideways, upwards, 1.0 + towards), vec3<f32>(-0.406, 0.507, 0.761));
         lit = 0.5 + 0.5 * clamp(facing, 0.0, 1.0);
+    } else if stemmed {
+        // Every corner lies on the stem where it is: the rings of the disc are the turns of a
+        // helix around it. A corner is on the turn that the middle of its cell is on, also
+        // where one ring ends and the next begins. As on a sphere, a line is drawn as a patch.
+        let on = select(corner.xz, corner.xy, line);
+        let at = tile.lift.zw + (cell + on) * tile.cell;
+        let mid = tile.lift.zw + (cell + vec2<f32>(0.5, 0.5)) * tile.cell;
+        var round = fract(atan2(-mid.y, mid.x + 1e-6) / 6.2831853);
+        let more = fract(atan2(-at.y, at.x) / 6.2831853) - round;
+        round += more - floor(more + 0.5);
+        // How far along the stem that is, and where the middle of the stem is there: on an arc
+        // that starts upright at the middle of the base. The same as `Stem::at` of the layout.
+        // Zoomed out, the innermost cell is many rings wide: the helix is pulled towards the
+        // root by most of a cell, so that the stem starts on the base and not above it.
+        let pulled = 0.75 * (max(tile.cell.x, tile.cell.y) - 1.0);
+        let turns = max(length(at) + round - pulled, 0.0) / max(tile.stem.x - pulled, 1.0);
+        let along = pow(clamp(turns, 0.0, 1.0), 0.6666667);
+        let bend = tile.stem.w * along;
+        let arc = tile.stem.y / tile.stem.w;
+        let half = sin(bend * 0.5);
+        let lean = vec3<f32>(cos(tile.origin.x), 0.0, sin(tile.origin.x));
+        let middle = lean * (arc * 2.0 * half * half) + vec3<f32>(0.0, arc * sin(bend), 0.0);
+        let bent = lean * cos(bend) - vec3<f32>(0.0, sin(bend), 0.0);
+        let level = vec3<f32>(-lean.z, 0.0, lean.x);
+        let angle = 6.2831853 * round;
+        let outward = bent * cos(angle) + level * sin(angle);
+        let far = tile.stem.z * (STEM_ROOT + (1.0 - STEM_ROOT) * along * along) + select(corner.y * height * globals.params.x, 0.0, line);
+        p = globals.plant.xyz + middle + outward * far;
+        // Lit from one side, and darker where the inside of the stem is seen through its end.
+        lit = 0.8 + 0.2 * dot(outward, vec3<f32>(-0.406, 0.507, 0.761));
+        if dot(outward, globals.eye.xyz - p) < 0.0 {
+            lit *= 0.72;
+        }
+    } else if globals.helix.y > 4.5 {
+        // The base of a plant: every corner lies on the sphere that it is a slice of, the
+        // middle of its disc at the top. The same as `Plant::ground` of the layout.
+        let ball = globals.helix.x;
+        let on = select(corner.xz, corner.xy, line);
+        let at = tile.lift.zw + (cell + on) * tile.cell;
+        let far = min(dot(at, at), 4.0 * ball * ball);
+        let part = far / (4.0 * ball * ball);
+        let wide = sqrt(1.0 - part);
+        let away = vec3<f32>(at.x * wide / ball, 1.0 - 2.0 * part, at.y * wide / ball);
+        // Its columns are kept low and reach up to the sphere from inside it, so that none of
+        // them hides where the stems start: the top of the sphere is the foot of the plant.
+        let stands = select((corner.y * height - abs(height)) * globals.params.x * 0.25, 0.0, line);
+        p = globals.plant.xyz + vec3<f32>(at.x * wide, -far / (2.0 * ball), at.y * wide) + away * stands;
+        lit = 0.72 + 0.28 * clamp(dot(away, vec3<f32>(-0.406, 0.761, 0.507)), 0.0, 1.0);
     } else if line {
         // A line: an upright strip that faces the camera, as wide as its cell.
         let across = (corner.x - 0.5) * max(tile.cell.x, tile.cell.y);
@@ -260,7 +329,12 @@ struct Globals {
     coil: [f32; 4],
     sphere: [f32; 4],
     up: [f32; 4],
+    plant: [f32; 4],
+    eye: [f32; 4],
 }
+
+/// Bytes of what the shader is told about one tile.
+const TILE_INFO: u64 = 48;
 
 /// One box from (0, 0, 0) to (1, 1, 1): position and normal of the four corners of each face.
 fn box_mesh() -> (Vec<[f32; 6]>, Vec<u16>) {
@@ -450,6 +524,80 @@ fn coil_hit(coil: &Coil, spacing: f64, from: [f64; 3], along: [f64; 3]) -> Optio
     })
 }
 
+/// The point of the layout whose weight a line of sight first meets on a plant: on the outside
+/// of one of its stems or, through the open end of one, on its inside, or on the base. The line
+/// starts at `from` and runs along `along`; both are given across, up and along the ground,
+/// from the middle of the base.
+fn plant_hit(plant: &Plant, spacing: f64, from: [f64; 3], along: [f64; 3]) -> Option<(f64, f64)> {
+    let inner = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let a = inner(along, along);
+    if a < 1e-18 {
+        return None;
+    }
+    let point = |s: f64| -> [f64; 3] { std::array::from_fn(|i| from[i] + along[i] * s) };
+    // How far along the line the nearest weight met so far is, and where that is in the layout.
+    let mut best: Option<(f64, (f64, f64))> = None;
+    // The base: where the line goes into the sphere that it is a slice of, if that is above
+    // its rim, or else, seen from below, where it comes out of it.
+    let apart = [from[0], from[1] + plant.radius, from[2]];
+    let (b, c) = (2.0 * inner(apart, along), inner(apart, apart) - plant.radius * plant.radius);
+    let root = (b * b - 4.0 * a * c).sqrt();
+    if root.is_finite() {
+        best = [(-b - root) / (2.0 * a), (-b + root) / (2.0 * a)].into_iter().filter(|&s| s > 0.0).find_map(|s| {
+            let (x, y) = plant.flat(point(s))?;
+            Some((s, (plant.cx + x, plant.cy + y)))
+        });
+    }
+    for stem in plant.stems.iter().flatten() {
+        // The part of the line inside a ball that holds all of the stem: one around the point
+        // halfway between its two ends.
+        let middle = stem.axis(1.0, spacing)[0].map(|p| p / 2.0);
+        let radius = stem.long(spacing) / 2.0 + stem.width;
+        let apart: [f64; 3] = std::array::from_fn(|i| from[i] - middle[i]);
+        let (b, c) = (2.0 * inner(apart, along), inner(apart, apart) - radius * radius);
+        let root = (b * b - 4.0 * a * c).sqrt();
+        if !root.is_finite() {
+            continue;
+        }
+        let (near, far) = (((-b - root) / (2.0 * a)).max(0.0), (-b + root) / (2.0 * a));
+        if far <= near || best.is_some_and(|(s, _)| s <= near) {
+            continue;
+        }
+        // How far outside the stem the line is, where it is beside the stem.
+        let outside = |s: f64| stem.around(point(s), spacing).map(|(along, _, out)| out - stem.radius(along));
+        let mut last: Option<(f64, f64)> = None;
+        for i in 0..=SIGHT_STEPS {
+            let s = near + (far - near) * i as f64 / SIGHT_STEPS as f64;
+            let Some(out) = outside(s) else {
+                last = None;
+                continue;
+            };
+            if let Some((before, was)) = last
+                && (was > 0.0) != (out > 0.0)
+            {
+                // Between these two steps the line goes through the stem: halve down to where.
+                let (mut a, mut b) = (before, s);
+                for _ in 0..40 {
+                    let mid = (a + b) / 2.0;
+                    match outside(mid) {
+                        Some(m) if (m > 0.0) == (was > 0.0) => a = mid,
+                        _ => b = mid,
+                    }
+                }
+                if best.is_none_or(|(s, _)| a < s)
+                    && let Some((along, angle, _)) = stem.around(point(a), spacing)
+                {
+                    let (x, y) = stem.flat(along, angle);
+                    best = Some((a, (stem.cx + x, stem.cy + y)));
+                }
+                break;
+            }
+            last = Some((s, out));
+        }
+    }
+    best.map(|(_, at)| at)
+}
+
 /// The height above its rim of a spiral that climbs, at a point of the layout: its own height
 /// stretched by `spacing`, and level ground beyond the rim.
 fn helix_ground(helix: &Helix, spacing: f64, x: f64, y: f64) -> f64 {
@@ -599,7 +747,7 @@ impl Gpu {
             label: Some("columns"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
-        let tile_stride = device.limits().min_uniform_buffer_offset_alignment.max(32);
+        let tile_stride = device.limits().min_uniform_buffer_offset_alignment.max(TILE_INFO as u32);
         let uniform = |dynamic: bool, size: u64| wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: dynamic,
@@ -617,7 +765,7 @@ impl Gpu {
                 wgpu::BindGroupLayoutEntry {
                     binding: 1,
                     visibility: wgpu::ShaderStages::VERTEX,
-                    ty: uniform(true, 32),
+                    ty: uniform(true, TILE_INFO),
                     count: None,
                 },
             ],
@@ -644,7 +792,7 @@ impl Gpu {
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
                         buffer: &tiles,
                         offset: 0,
-                        size: std::num::NonZeroU64::new(32),
+                        size: std::num::NonZeroU64::new(TILE_INFO),
                     }),
                 },
             ],
@@ -873,13 +1021,17 @@ impl Scene {
         let helix = doc.layout.helix;
         let coil = doc.layout.coil;
         let sphere = doc.layout.sphere;
+        let plant = doc.layout.plant.as_ref();
         let spacing = if doc.layout.only_3d() { settings.spacing.max(0.01) as f64 } else { 1.0 };
-        let tower = match (&coil, &sphere) {
-            (Some(c), _) => c.height(spacing),
-            (_, Some(s)) => 2.0 * s.radius,
+        // How far from the middle of its base a plant reaches, and how high.
+        let grown = plant.map(|p| p.reach(spacing));
+        let tower = match (&coil, &sphere, &grown) {
+            (Some(c), _, _) => c.height(spacing),
+            (_, Some(s), _) => 2.0 * s.radius,
+            (_, _, Some((_, high))) => *high,
             _ => helix.map_or(doc.layout.top(), |h| h.top()) * spacing,
         };
-        canvas.tall = tower;
+        canvas.tall = grown.map_or(tower, |(wide, high)| high.max(2.0 * wide));
         if let Some(c) = &coil {
             let b = doc.layout.bounds;
             let middle = (b.x + b.w / 2.0, b.y + b.h / 2.0);
@@ -959,6 +1111,21 @@ impl Scene {
                 canvas.camera.zoom =
                     (vh * 0.78 / (high - low)).min(vw * 0.8 / (deep * 1.1)).min(llm_microscope::camera::MAX_ZOOM);
             }
+        } else if let (Some(p), Some((wide, high))) = (plant, grown) {
+            if canvas.fit_all {
+                // All of it, seen from the side and a little from above.
+                canvas.fit_all = false;
+                (self.yaw, self.pitch) = (0.6, 0.3);
+                (canvas.camera.cx, canvas.camera.cy) = (p.cx, p.cy);
+                let tall = high + p.depth();
+                let seen = tall * (self.pitch.cos() as f64) + 2.0 * wide * (self.pitch.sin() as f64);
+                canvas.camera.zoom = (vh * 0.8 / seen.max(1.0))
+                    .min(vw * 0.86 / (2.0 * wide).max(1.0))
+                    .min(llm_microscope::camera::MAX_ZOOM);
+                self.height = tall * 0.45 - p.depth();
+            }
+            // The weights of a stem have no place on the ground to go to.
+            canvas.fit_tensor = None;
         } else if !stacked {
             self.height = 0.0;
         } else if let Some(t) = canvas.fit_tensor {
@@ -1003,8 +1170,8 @@ impl Scene {
                 // Round the coil, and up and down it.
                 self.yaw -= (dx / c.radius) as f32;
                 self.height += dy / (self.pitch.cos() as f64).max(0.35);
-            } else if stacked {
-                // Sideways as on screen, and up and down the stack.
+            } else if stacked || plant.is_some() {
+                // Sideways as on screen, and up and down the stack or the plant.
                 canvas.camera.cx -= cos * dx;
                 canvas.camera.cy -= -sin * dx;
                 let reach = tower * 0.1 + doc.layout.lift_step;
@@ -1089,6 +1256,14 @@ impl Scene {
                 let from = towards.map(|t| t * (focus + distance as f64));
                 canvas.hover = sphere_hit(s, from, eye.sight(x, y, aspect).map(f64::from))
                     .and_then(|(wx, wz)| canvas.hover_at(doc, mapping, wx, wz));
+            } else if let Some(p) = plant {
+                let from = [
+                    cx - p.cx + eye.position[0] as f64,
+                    height + eye.position[1] as f64,
+                    cy - p.cy + eye.position[2] as f64,
+                ];
+                canvas.hover = plant_hit(p, spacing, from, eye.sight(x, y, aspect).map(f64::from))
+                    .and_then(|(wx, wz)| canvas.hover_at(doc, mapping, wx, wz));
             } else if let Some(h) = &helix {
                 let from = [cx + eye.position[0] as f64, height + eye.position[1] as f64, cy + eye.position[2] as f64];
                 canvas.hover = helix_hit(h, spacing, from, eye.sight(x, y, aspect).map(f64::from))
@@ -1122,16 +1297,21 @@ impl Scene {
             h: flat.h * REACH,
         };
         // What of a coiled ribbon is in view is found tile by tile, on the cylinder, and what
-        // of a sphere likewise.
-        let reach = if coil.is_some() || sphere.is_some() { doc.layout.bounds } else { reach };
+        // of a sphere and of a plant likewise.
+        let reach = if coil.is_some() || sphere.is_some() || plant.is_some() { doc.layout.bounds } else { reach };
         let reach_far = distance * (1.0 + REACH as f32 * 3.0);
         // How far a column of height 1 stands out from a coiled ribbon: a part of what is in
         // view, as on the ground, but never so far that the turns are hidden.
-        // From a sphere likewise, as a part of its radius.
+        // From a sphere likewise, as a part of its radius, and from the stems of a plant as a
+        // part of how thick the thinnest of them is.
         let relief = settings.column_height as f64
-            * match (&coil, &sphere) {
-                (Some(c), _) => (c.band * COIL_RELIEF).min(vh / zoom * 0.05),
-                (_, Some(s)) => (s.radius * SPHERE_RELIEF).min(vh / zoom * 0.03),
+            * match (&coil, &sphere, plant) {
+                (Some(c), _, _) => (c.band * COIL_RELIEF).min(vh / zoom * 0.05),
+                (_, Some(s), _) => (s.radius * SPHERE_RELIEF).min(vh / zoom * 0.03),
+                (_, _, Some(p)) => {
+                    let thin = p.stems.iter().flatten().map(|s| s.width).fold(p.radius, f64::min);
+                    (thin * STEM_RELIEF).min(vh / zoom * 0.03)
+                }
                 _ => 0.0,
             };
         // Whether any of a stretch of a coiled ribbon may be in view: one that starts `along`
@@ -1175,22 +1355,57 @@ impl Scene {
             let radius = 2.0 * s.radius * (spread / 2.0).sin() + relief.abs();
             away - spread <= horizon && eye.sees(at, radius as f32, aspect, reach_far)
         };
+        // Where the middle of the base of a plant is, from the point looked at, and whether any
+        // of a ball around a point given from there may be in view.
+        let rooted = plant.map_or([0.0; 3], |p| [p.cx - canvas.camera.cx, -height, p.cy - canvas.camera.cy]);
+        let in_view = |at: [f64; 3], radius: f64| {
+            eye.sees(std::array::from_fn(|i| (rooted[i] + at[i]) as f32), radius as f32, aspect, reach_far)
+        };
+        // Whether any of a part of a stem may be in view: the part that a rectangle of its disc
+        // is wound into, which is `w` wide and `h` tall and starts at `x` and `y` from the
+        // middle of the disc.
+        let on_stem = |s: &Stem, x: f64, y: f64, w: f64, h: f64| {
+            let nearest = 0f64.clamp(x, x + w).hypot(0f64.clamp(y, y + h));
+            let furthest = x.abs().max((x + w).abs()).hypot(y.abs().max((y + h).abs()));
+            // What one turn more or less moves a weight along the stem here.
+            let turn = s.long(spacing) * (s.along(nearest + 1.0) - s.along(nearest));
+            if nearest < w.hypot(h) {
+                // It goes round the stem: all of the stem between its first ring and its last.
+                let (first, last) = (s.along(nearest), s.along(furthest + 1.0));
+                let (a, b) = (s.axis(first, spacing)[0], s.axis(last, spacing)[0]);
+                let radius = s.long(spacing) * (last - first) / 2.0 + s.radius(last) + relief.abs();
+                return in_view(std::array::from_fn(|i| (a[i] + b[i]) / 2.0), radius);
+            }
+            // A patch on one side of the stem: what lies between its corners.
+            let mid = (x + w / 2.0, y + h / 2.0);
+            let middle = s.at(mid.0, mid.1, mid, 0.0, spacing);
+            let radius = [(x, y), (x + w, y), (x, y + h), (x + w, y + h)]
+                .into_iter()
+                .map(|(cx, cy)| {
+                    let corner = s.at(cx, cy, mid, 0.0, spacing);
+                    (0..3).map(|i| (corner[i] - middle[i]).powi(2)).sum::<f64>().sqrt()
+                })
+                .fold(0.0, f64::max);
+            in_view(middle, radius * 1.25 + turn + relief.abs())
+        };
         let rgb = mapping.colormap == Colormap::Rgb;
         let mut wanted: Vec<(f32, TileKey)> = Vec::new();
         let mut wanted_views: Vec<View> = Vec::new();
         let mut budget = BUILDS_PER_FRAME;
         let mut info = FrameInfo::default();
         // Per tile drawn: where it is and which columns.
-        let mut draws: Vec<([f32; 8], Key)> = Vec::new();
+        let mut draws: Vec<([f32; 12], Key)> = Vec::new();
         // Tensors of the stack further than this above or below the point looked at are left out.
         let storeys = flat.h * REACH * 1.5 / (self.pitch.cos() as f64).max(0.3);
         let mut named: Vec<u32> = Vec::new();
         let mut sorting = false;
 
-        for group in &doc.layout.groups {
+        for (index, group) in doc.layout.groups.iter().enumerate() {
             if !group.rect.intersects(&reach) {
                 continue;
             }
+            // The stem that the disc of the group is wound around, in a plant.
+            let stem = plant.and_then(|p| p.stem(index));
             for &tensor in &group.tensors {
                 let Some(wr) = doc.layout.rect(tensor) else { continue };
                 if !wr.intersects(&reach) {
@@ -1202,7 +1417,7 @@ impl Scene {
                     continue;
                 }
                 let meta = doc.model.tensors.get(tensor as usize);
-                if coil.is_none() && sphere.is_none() {
+                if coil.is_none() && sphere.is_none() && plant.is_none() {
                     named.push(tensor);
                 }
                 if let Some(meta) = meta {
@@ -1241,7 +1456,7 @@ impl Scene {
                 // The level whose columns are COLUMN_PX to twice that wide at the centre.
                 let wide = match (coil, sphere) {
                     _ if settings.lines => LINE_PX,
-                    (None, None) => COLUMN_PX,
+                    (None, None) if plant.is_none() => COLUMN_PX,
                     _ => COIL_PX,
                 };
                 let level = ((wide / zoom / geom.stride as f64).log2().ceil().max(0.0) as u8).min(geom.max_level());
@@ -1336,6 +1551,22 @@ impl Scene {
                                     ((wr.bottom() - start) / s.rows) as f32,
                                 ]);
                             }
+                            // Where the tile is on a plant, if any of it is in view: wound
+                            // around its stem, or on the ground in the base.
+                            if let Some(p) = plant {
+                                let (left, top) = (wr.x + tx as f64 * tile_w, origin_y + ty as f64 * tile_h);
+                                let (w, h) = (tile_w.min(wr.right() - left), tile_h.min(wr.bottom() - top));
+                                let seen = match stem {
+                                    Some(s) => on_stem(s, left - s.cx, top - s.cy, w, h),
+                                    None => in_view(
+                                        p.ground(left + w / 2.0 - p.cx, top + h / 2.0 - p.cy, 0.0),
+                                        w.hypot(h) * 0.6 + relief.abs(),
+                                    ),
+                                };
+                                if !seen {
+                                    continue;
+                                }
+                            }
                             let key = Key { tensor, band: band_index as u16, display: mapping.display, level, tx, ty };
                             let keys = views.iter().map(|&view| TileKey { view, level, tx, ty });
                             let tiles: Vec<Arc<Tile>> = keys.clone().filter_map(|k| doc.store.get(k)).collect();
@@ -1391,10 +1622,16 @@ impl Scene {
                                     info.preview_tiles += c.preview as usize;
                                     let ox = wr.x + tx as f64 * tile_w - canvas.camera.cx;
                                     let oz = origin_y + ty as f64 * tile_h - canvas.camera.cy;
-                                    // From the middle of a spiral that climbs, which is exact.
-                                    let (mx, mz) = helix.map_or((0.0, 0.0), |h| {
-                                        (wr.x + tx as f64 * tile_w - h.cx, origin_y + ty as f64 * tile_h - h.cy)
-                                    });
+                                    // From the middle of a spiral that climbs, which is exact, or
+                                    // of the disc that is wound around a stem.
+                                    let (mx, mz) = match (&helix, stem) {
+                                        (Some(h), _) => (h.cx, h.cy),
+                                        (_, Some(s)) => (s.cx, s.cy),
+                                        // Or of the disc of the base of a plant.
+                                        _ if let Some(p) = plant => (p.cx, p.cy),
+                                        _ => (wr.x + tx as f64 * tile_w, origin_y + ty as f64 * tile_h),
+                                    };
+                                    let (mx, mz) = (wr.x + tx as f64 * tile_w - mx, origin_y + ty as f64 * tile_h - mz);
                                     let place = [
                                         ox as f32,
                                         oz as f32,
@@ -1405,7 +1642,18 @@ impl Scene {
                                         mx as f32,
                                         mz as f32,
                                     ];
-                                    draws.push((coiled.unwrap_or(place), key));
+                                    let mut told = [0.0; 12];
+                                    told[..8].copy_from_slice(&coiled.unwrap_or(place));
+                                    if let Some(s) = stem {
+                                        told[0] = s.lean.rem_euclid(std::f64::consts::TAU) as f32;
+                                        told[8..].copy_from_slice(&[
+                                            s.turns as f32,
+                                            s.long(spacing) as f32,
+                                            s.width as f32,
+                                            s.bend as f32,
+                                        ]);
+                                    }
+                                    draws.push((told, key));
                                 }
                             }
                         }
@@ -1428,9 +1676,9 @@ impl Scene {
         // A column of height 1 is this fraction of the ground the flat view shows, top to bottom.
         // Between stacked tensors it is a fixed part of the space from one to the next instead,
         // and on a spiral that climbs it is lower, so that the columns do not hide the slope.
-        // On a coiled ribbon it is a part of the width of the ribbon, and on a sphere a part of
-        // its radius.
-        let column = if coil.is_some() || sphere.is_some() {
+        // On a coiled ribbon it is a part of the width of the ribbon, on a sphere a part of
+        // its radius, and on a plant a part of how thick its stems are.
+        let column = if coil.is_some() || sphere.is_some() || plant.is_some() {
             relief as f32
         } else if stacked {
             (doc.layout.lift_step * spacing * 0.4) as f32 * settings.column_height
@@ -1445,18 +1693,21 @@ impl Scene {
             helix: match (&helix, &coil, &sphere) {
                 (_, Some(c), _) => [c.drop(1.0, spacing) as f32, 3.0, c.radius as f32, focus as f32],
                 (_, _, Some(s)) => [s.radius as f32, 4.0, (s.radius - focus) as f32, 0.0],
+                _ if let Some(p) = plant => [p.radius as f32, 5.0, 0.0, 0.0],
                 (Some(h), _, _) => [(h.drop * spacing) as f32, if h.round { 2.0 } else { 1.0 }, 0.0, 0.0],
                 _ => [0.0; 4],
             },
             coil: [focus as f32 + distance * self.pitch.cos(), 0.0, 0.0, 0.0],
             sphere: [pitch_sin as f32, pitch_cos as f32, 0.0, 0.0],
             up: [eye.up[0], eye.up[1], eye.up[2], 0.0],
+            plant: [rooted[0] as f32, rooted[1] as f32, rooted[2] as f32, 0.0],
+            eye: [eye.position[0], eye.position[1], eye.position[2], 0.0],
         };
         state.queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&globals));
         let stride = gpu.tile_stride as usize;
         let mut tile_data = vec![0u8; draws.len() * stride];
         for (i, (place, _)) in draws.iter().enumerate() {
-            tile_data[i * stride..i * stride + 32].copy_from_slice(bytemuck::bytes_of(place));
+            tile_data[i * stride..i * stride + TILE_INFO as usize].copy_from_slice(bytemuck::bytes_of(place));
         }
         if !tile_data.is_empty() {
             state.queue.write_buffer(&gpu.tiles, 0, &tile_data);
@@ -1516,7 +1767,7 @@ impl Scene {
                 "Drag to turn  ·  scroll to zoom"
             } else if coil.is_some() {
                 "Drag to turn  ·  right-drag or Shift-drag to move up, down and around  ·  scroll to zoom"
-            } else if stacked {
+            } else if stacked || plant.is_some() {
                 "Drag to turn  ·  right-drag or Shift-drag to move up, down and sideways  ·  scroll to zoom"
             } else {
                 "Drag to turn  ·  right-drag or Shift-drag to move  ·  scroll to zoom"
@@ -1539,6 +1790,20 @@ impl Scene {
         if !settings.labels {
             return;
         }
+        // Where a point is on screen that is given from the point looked at, and how many pixels
+        // one weight is wide there.
+        let spot = |p: [f32; 4]| -> Option<(egui::Pos2, f32)> {
+            let m = &globals.view_proj;
+            let clip: Vec<f32> = (0..4).map(|r| (0..4).map(|c| m[c * 4 + r] * p[c]).sum()).collect();
+            if clip[3] <= distance * 0.02 {
+                return None;
+            }
+            let at = pos2(
+                rect.center().x + clip[0] / clip[3] * rect.width() / 2.0,
+                rect.center().y - clip[1] / clip[3] * rect.height() / 2.0,
+            );
+            Some((at, zoom as f32 * distance / clip[3]))
+        };
         // Where a point of the layout, lifted to the top of the tallest column, is on screen,
         // and how many pixels one weight is wide there.
         let place = |x: f64, y: f64, up: f64| -> Option<(egui::Pos2, f32)> {
@@ -1554,16 +1819,7 @@ impl Scene {
                 let at: [f32; 3] = std::array::from_fn(|i| over as f32 * eye.up[i] - (focus * towards[i]) as f32);
                 p = [at[0], at[1], at[2], 1.0];
             }
-            let m = &globals.view_proj;
-            let clip: Vec<f32> = (0..4).map(|r| (0..4).map(|c| m[c * 4 + r] * p[c]).sum()).collect();
-            if clip[3] <= distance * 0.02 {
-                return None;
-            }
-            let at = pos2(
-                rect.center().x + clip[0] / clip[3] * rect.width() / 2.0,
-                rect.center().y - clip[1] / clip[3] * rect.height() / 2.0,
-            );
-            Some((at, zoom as f32 * distance / clip[3]))
+            spot(p)
         };
         // Nearest first, so that when names would overlap the one in front is kept.
         let mut labels: Vec<(f32, egui::Pos2, String, bool, Explained)> = Vec::new();
@@ -1582,7 +1838,8 @@ impl Scene {
         let lifted = |tensor: Option<u32>, x: f64, y: f64| match (&helix, tensor) {
             (Some(h), _) => helix_ground(h, spacing, x, y) - height,
             (None, Some(t)) => doc.layout.lift_of(t) * spacing - height,
-            (None, None) => 0.0,
+            // On the ground, which only under a plant is not where the camera looks.
+            (None, None) => -height,
         };
         for &tensor in &named {
             let Some(wr) = doc.layout.rect(tensor) else { continue };
@@ -1611,12 +1868,22 @@ impl Scene {
             if stacked && up.abs() > storeys {
                 continue;
             }
-            let Some((at, scale)) = place(x, y, up) else { continue };
+            // The name of a stem of a plant stands at its end.
+            let stem = plant.and_then(|p| p.stem(index));
+            let found = match stem {
+                Some(s) => {
+                    let end = s.axis(1.0, spacing)[0];
+                    spot([(rooted[0] + end[0]) as f32, (rooted[1] + end[1]) as f32, (rooted[2] + end[2]) as f32, 1.0])
+                }
+                None => place(x, y, up),
+            };
+            let Some((at, scale)) = found else { continue };
             // Only while the tensors inside are too small to carry their own names, or while
             // its explanation is open. An open one is placed first, so that it is not dropped.
-            let width = match (&coil, &sphere) {
-                (Some(c), _) => 2.0 * c.radius,
-                (_, Some(s)) => 2.0 * s.radius,
+            let width = match (&coil, &sphere, stem) {
+                (Some(c), _, _) => 2.0 * c.radius,
+                (_, Some(s), _) => 2.0 * s.radius,
+                (_, _, Some(s)) => s.long(spacing) / 2.0,
                 _ => r.w,
             } as f32
                 * scale;
@@ -1709,6 +1976,46 @@ mod tests {
         assert_eq!(coil_hit(&coil, 1.0, [0.0, 50.0, -400.0], [0.0, 0.0, 1.0]), None);
         assert_eq!(coil_hit(&coil, 1.0, [0.0, -coil.height(1.0) - 50.0, -400.0], [0.0, 0.0, 1.0]), None);
         assert_eq!(coil_hit(&coil, 1.0, [0.0, 50.0, 0.0], [0.0, -1.0, 0.0]), None);
+    }
+
+    #[test]
+    fn a_line_of_sight_meets_a_plant_on_a_stem_or_on_its_base() {
+        let stem =
+            |cx: f64, lean: f64, bend: f64| Stem { cx, cy: 50.0, turns: 101.5, length: 400.0, width: 40.0, lean, bend };
+        let plant = Plant {
+            base: 0,
+            cx: 1000.0,
+            cy: 2000.0,
+            radius: 300.0,
+            stems: vec![None, Some(stem(5000.0, 0.0, 1.2)), Some(stem(6000.0, 3.0, 0.4))],
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-3 && (a.1 - b.1).abs() < 1e-3;
+        for spacing in [1.0, 2.0] {
+            for (index, x, y) in [(1, 60.5, -20.25), (1, -10.0, 85.0), (2, 30.0, 70.5), (2, -55.0, -5.5)] {
+                let s = plant.stems[index].unwrap();
+                // From straight outside the place on the stem: the place aimed at.
+                let (on, out) = (s.at(x, y, (x, y), 0.0, spacing), s.at(x, y, (x, y), 30.0, spacing));
+                let hit = plant_hit(&plant, spacing, out, std::array::from_fn(|i| on[i] - out[i])).unwrap();
+                assert!(near(hit, (s.cx + x, s.cy + y)), "{index} {x} {y}: {hit:?}");
+                // From the middle of the stem there, its inside is met at the same place.
+                let within = s.at(x, y, (x, y), -s.radius(s.along(x.hypot(y) + Stem::round(x, y))), spacing);
+                let hit = plant_hit(&plant, spacing, within, std::array::from_fn(|i| on[i] - within[i])).unwrap();
+                assert!(near(hit, (s.cx + x, s.cy + y)), "inside {index} {x} {y}: {hit:?}");
+            }
+        }
+        // Straight down beside the stems the base is met, where it is in the layout; beyond
+        // its rim and looking up there is nothing.
+        let on = plant.ground(-200.0, 50.0, 0.0);
+        let down = plant_hit(&plant, 1.0, [on[0], 900.0, on[2]], [0.0, -1.0, 0.0]).unwrap();
+        assert!(near(down, (800.0, 2050.0)) && on[1] < -50.0);
+        assert_eq!(plant_hit(&plant, 1.0, [-400.0, 900.0, 50.0], [0.0, -1.0, 0.0]), None);
+        assert_eq!(plant_hit(&plant, 1.0, [-200.0, 900.0, 50.0], [0.0, 1.0, 0.0]), None);
+        assert_eq!(plant_hit(&plant, 1.0, [-200.0, 900.0, 50.0], [0.0; 3]), None);
+        // A stem in front of the base hides it.
+        let s = plant.stems[1].unwrap();
+        let top = s.at(-70.0, 0.25, (-70.0, 0.25), 0.0, 1.0);
+        let over = plant_hit(&plant, 1.0, [top[0], top[1] + 500.0, top[2]], [0.0, -1.0, 0.0]).unwrap();
+        assert!(over.0 > 4000.0, "{over:?}");
     }
 
     #[test]

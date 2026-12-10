@@ -163,9 +163,22 @@ of them.
   with the tensors outside the blocks (embedding, output) as the first, larger one. Pointing
   and clicking work as on the other spirals, and the name of a disc explains its block.
 
+- **Plant (3D)** grows the discs of *Round spiral per block* into a plant. The largest block
+  is the base: its disc laid over a slice off the top of a sphere, the middle of the disc at
+  the top and every weight with the same share of it. Every other block is a stem that starts
+  at the top of the base: its round spiral is wound around the stem as a tight helix, one ring of the
+  disc to a turn, so the first weight of the block is at the root and the last at the end,
+  and each tensor is a band around its stem. A stem is thin at the root and widens towards
+  its end like a trumpet, by as much as gives every weight the same share of its surface.
+  The first stem stands almost upright and each next one bends over further, to another
+  side, as the seeds of a sunflower are set. It is only drawn in the 3D view, and *Spacing*
+  sets how long the stems are. Dragging turns the plant, right-drag or Shift-drag moves
+  sideways and up and down, pointing and clicking work as on the discs, the name at the end
+  of a stem explains its block, and double-clicking the background shows all of it again.
+
 From the command line: `--arrangement physical`, `sorted`, `square`, `round`,
-`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d`, `helix`, `sphere` or
-`block-spirals`.
+`square-inverse`, `round-inverse`, `stacked`, `square-3d`, `round-3d`, `helix`, `sphere`,
+`block-spirals` or `plant`.
 
 ## Printing
 

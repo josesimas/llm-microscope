@@ -83,6 +83,196 @@ pub struct Layout {
     /// How the rectangle of all tensors is wrapped around a sphere, where that is what is
     /// drawn. `None` in every other arrangement.
     pub sphere: Option<Sphere>,
+    /// Which of the discs of the groups is the base of a plant and how the others grow out of
+    /// it as stems, where that is what is drawn. `None` in every other arrangement.
+    pub plant: Option<Plant>,
+}
+
+/// How far from upright the end of the outermost stem of a plant has turned: past level, so
+/// that the outer stems droop.
+const PLANT_DROOP: f64 = 2.0;
+/// How wide a stem is at its end at most, as a part of its length.
+const STEM_FLARE: f64 = 0.14;
+/// How much of the room between the ends of neighbouring stems a stem takes up.
+const STEM_ROOM: f64 = 0.26;
+/// How thick a stem is at its root, as a part of how thick it is at its end: enough to be
+/// seen standing on the base.
+pub const STEM_ROOT: f64 = 0.06;
+/// The angle from one stem to the next around the plant: the golden angle, as leaves have it.
+const STEM_TURN: f64 = 2.399_963_229_728_653;
+
+/// The discs of the groups as a plant: the largest is its base, a slice off the top of a
+/// sphere, and every other one is a stem that grows from the top of the base.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Plant {
+    /// The group whose disc is the base.
+    pub base: usize,
+    /// The middle of the base in the layout: where the stems start.
+    pub cx: f64,
+    pub cy: f64,
+    /// The radius of the base.
+    pub radius: f64,
+    /// The stem of each group; `None` for the base and for groups without weights.
+    pub stems: Vec<Option<Stem>>,
+}
+
+impl Plant {
+    /// The stem of a group.
+    pub fn stem(&self, group: usize) -> Option<&Stem> {
+        self.stems.get(group)?.as_ref()
+    }
+
+    /// How far below its top the rim of the base is. The base is a slice off the top of a
+    /// sphere whose radius is that of the disc: the middle of the disc is the top of the
+    /// sphere, where the stems start, and the rim is a third of the way down to its equator
+    /// as an angle. Every weight has the same share of the slice as it has of the disc.
+    pub fn depth(&self) -> f64 {
+        self.radius / 2.0
+    }
+
+    /// Where a point of the disc of the base is on the slice of the sphere, given relative to
+    /// the middle of the disc: across, up and along the ground, from the top of the sphere.
+    /// `out` is how far it stands out from the sphere.
+    pub fn ground(&self, x: f64, y: f64, out: f64) -> [f64; 3] {
+        let ball = self.radius.max(1e-300);
+        let far = (x * x + y * y).min(4.0 * ball * ball);
+        let part = far / (4.0 * ball * ball);
+        let wide = (1.0 - part).sqrt();
+        // The direction that points out of the sphere there.
+        let away = [x * wide / ball, 1.0 - 2.0 * part, y * wide / ball];
+        [x * wide + out * away[0], -far / (2.0 * ball) + out * away[1], y * wide + out * away[2]]
+    }
+
+    /// The point of the disc of the base, relative to its middle, that a point of the slice of
+    /// the sphere is, given as `ground` gives its own. `None` below the rim.
+    pub fn flat(&self, point: [f64; 3]) -> Option<(f64, f64)> {
+        let down = -point[1];
+        if !(0.0..=self.depth()).contains(&down) {
+            return None;
+        }
+        let (far, beside) = ((2.0 * self.radius * down).sqrt(), point[0].hypot(point[2]));
+        Some(if beside > 0.0 { (point[0] * far / beside, point[2] * far / beside) } else { (0.0, 0.0) })
+    }
+
+    /// How far from the middle of the base any of the plant is at most, and how high above it.
+    pub fn reach(&self, spacing: f64) -> (f64, f64) {
+        let mut reach = (self.radius * 0.75f64.sqrt(), 0.0f64);
+        for stem in self.stems.iter().flatten() {
+            let [end, _, _] = stem.axis(1.0, spacing);
+            reach.0 = reach.0.max(end[0].hypot(end[2]) + stem.width);
+            // A stem that droops is highest where it is level.
+            let level = (std::f64::consts::FRAC_PI_2 / stem.bend).min(1.0);
+            reach.1 = reach.1.max(stem.axis(level, spacing)[0][1] + stem.width);
+        }
+        reach
+    }
+}
+
+/// One disc of a plant drawn as a stem. The round spiral of the disc is a tight helix around
+/// the stem: every ring of the disc is one turn of it, the middle of the disc is the root and
+/// the rim is the end. The stem is thin at the root and widens towards its end like a trumpet,
+/// by as much as gives every weight the same share of its surface as it has of the disc. It
+/// starts upright and bends over to one side along an arc.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stem {
+    /// The middle of its disc in the layout.
+    pub cx: f64,
+    pub cy: f64,
+    /// Turns the helix makes from the root to the end: the rings of the disc.
+    pub turns: f64,
+    /// The length of the stem.
+    pub length: f64,
+    /// Its radius at the end.
+    pub width: f64,
+    /// The side it bends over to, as an angle around the plant.
+    pub lean: f64,
+    /// How far from upright its end has turned.
+    pub bend: f64,
+}
+
+impl Stem {
+    /// The stem of a disc of `rings` rings whose middle is at `cx`, `cy`, with a radius at the
+    /// end that is `flare` times its length.
+    fn new(cx: f64, cy: f64, rings: f64, flare: f64, lean: f64, bend: f64) -> Self {
+        // As much surface as the disc has area: that of a trumpet is a third of the length
+        // times the circumference at the end.
+        let length = rings * (1.5 / flare).sqrt();
+        Stem { cx, cy, turns: rings + 1.5, length, width: flare * length, lean, bend: bend.max(1e-3) }
+    }
+
+    /// How far round its ring a point of the disc is, given relative to the middle of the disc:
+    /// 0 to 1, anticlockwise from the right as seen on the flat disc, where y points down.
+    pub fn round(x: f64, y: f64) -> f64 {
+        ((-y).atan2(x) / std::f64::consts::TAU).rem_euclid(1.0)
+    }
+
+    /// How far along the stem the helix is after `turns`: 0 at the root, 1 at the end.
+    pub fn along(&self, turns: f64) -> f64 {
+        (turns / self.turns).clamp(0.0, 1.0).powf(2.0 / 3.0)
+    }
+
+    /// The turns the helix has made `along` the stem.
+    pub fn turns_at(&self, along: f64) -> f64 {
+        self.turns * along.clamp(0.0, 1.0).powf(1.5)
+    }
+
+    /// The radius of the stem `along` it.
+    pub fn radius(&self, along: f64) -> f64 {
+        self.width * (STEM_ROOT + (1.0 - STEM_ROOT) * along * along)
+    }
+
+    /// The length of the stem when `spacing` stretches it.
+    pub fn long(&self, spacing: f64) -> f64 {
+        self.length * spacing
+    }
+
+    /// The middle of the stem `along` it, and the two directions across it there: the one in
+    /// which it bends and the level one. All are given across, up and along the ground, from
+    /// the middle of the base.
+    pub fn axis(&self, along: f64, spacing: f64) -> [[f64; 3]; 3] {
+        let (sin, cos) = self.lean.sin_cos();
+        let arc = self.long(spacing) / self.bend;
+        let (s, c) = (self.bend * along).sin_cos();
+        // Out from the foot by 1 − cos, worked out so that it is exact for a small bend.
+        let half = (self.bend * along / 2.0).sin();
+        let out = arc * 2.0 * half * half;
+        [[out * cos, arc * s, out * sin], [c * cos, -s, c * sin], [-sin, 0.0, cos]]
+    }
+
+    /// Where a point of the disc is on the stem, given relative to the middle of the disc. The
+    /// ring it is counted on is the one that `near`, another such point, is on: the corners of
+    /// a cell are all placed as its middle is, also where a ring ends and the next begins.
+    pub fn at(&self, x: f64, y: f64, near: (f64, f64), out: f64, spacing: f64) -> [f64; 3] {
+        let round = Self::round(near.0, near.1);
+        let more = Self::round(x, y) - round;
+        let round = round + more - more.round();
+        let along = self.along(x.hypot(y) + round);
+        let [middle, bent, level] = self.axis(along, spacing);
+        let far = self.radius(along) + out;
+        let (sin, cos) = (std::f64::consts::TAU * round).sin_cos();
+        std::array::from_fn(|i| middle[i] + far * (cos * bent[i] + sin * level[i]))
+    }
+
+    /// The point of the disc, relative to its middle, that lies `along` the stem at `angle`
+    /// around it.
+    pub fn flat(&self, along: f64, angle: f64) -> (f64, f64) {
+        let round = (angle / std::f64::consts::TAU).rem_euclid(1.0);
+        let far = (self.turns_at(along) - round).max(0.0);
+        let (sin, cos) = (std::f64::consts::TAU * round).sin_cos();
+        (far * cos, -far * sin)
+    }
+
+    /// For a point given as `axis` gives its own: how far along the stem it is, at which angle
+    /// around it, and how far from its middle. `None` before the root and beyond the end.
+    pub fn around(&self, point: [f64; 3], spacing: f64) -> Option<(f64, f64, f64)> {
+        let (sin, cos) = self.lean.sin_cos();
+        let arc = self.long(spacing) / self.bend;
+        // In the plane the stem bends in: out from the foot and up, and beside that plane.
+        let (out, up, beside) = (point[0] * cos + point[2] * sin, point[1], point[2] * cos - point[0] * sin);
+        let along = up.atan2(arc - out) / self.bend;
+        let inwards = arc - (arc - out).hypot(up);
+        (0.0..=1.0).contains(&along).then(|| (along, beside.atan2(inwards), inwards.hypot(beside)))
+    }
 }
 
 /// The rectangle of all weights wrapped around a sphere: its width goes once around, and its
@@ -335,10 +525,14 @@ pub enum Arrangement {
     Sphere,
     /// The groups of the logical arrangement, the weights of each wound into a round spiral.
     BlockSpirals,
+    /// As [`Arrangement::BlockSpirals`], grown into a plant: the largest disc is the base, and
+    /// every other one is a tight helix around a stem that grows from its middle. Only drawn
+    /// in 3D.
+    Plant,
 }
 
 impl Arrangement {
-    pub const ALL: [Arrangement; 13] = [
+    pub const ALL: [Arrangement; 14] = [
         Arrangement::Logical,
         Arrangement::Physical,
         Arrangement::Sorted,
@@ -352,6 +546,7 @@ impl Arrangement {
         Arrangement::Coil,
         Arrangement::Sphere,
         Arrangement::BlockSpirals,
+        Arrangement::Plant,
     ];
 
     /// The arrangement that a name given on the command line stands for.
@@ -370,6 +565,7 @@ impl Arrangement {
             "helix" => Arrangement::Coil,
             "sphere" => Arrangement::Sphere,
             "block-spirals" => Arrangement::BlockSpirals,
+            "plant" => Arrangement::Plant,
             _ => return None,
         })
     }
@@ -383,6 +579,7 @@ impl Arrangement {
                 | Arrangement::RoundHelix
                 | Arrangement::Coil
                 | Arrangement::Sphere
+                | Arrangement::Plant
         )
     }
 
@@ -401,6 +598,7 @@ impl Arrangement {
             Arrangement::Coil => "Helix (3D)",
             Arrangement::Sphere => "Sphere (3D)",
             Arrangement::BlockSpirals => "Round spiral per block",
+            Arrangement::Plant => "Plant (3D)",
         }
     }
 }
@@ -440,7 +638,7 @@ impl Layout {
 
     /// Whether the arrangement has no flat view: it is only drawn in 3D.
     pub fn only_3d(&self) -> bool {
-        self.stacked() || self.helix.is_some() || self.coil.is_some() || self.sphere.is_some()
+        self.stacked() || self.helix.is_some() || self.coil.is_some() || self.sphere.is_some() || self.plant.is_some()
     }
 
     /// How high a tensor floats; 0 where the tensors are not stacked.
@@ -713,6 +911,50 @@ fn block_spirals(model: &Model) -> Layout {
     }
 }
 
+/// The discs of the groups grown into a plant: the largest is the base, and the others are
+/// stems that start at its middle, the first upright and each next one bent over further to
+/// another side, as the seeds of a sunflower are set.
+fn plant(model: &Model) -> Layout {
+    let mut out = block_spirals(model);
+    let side = |d: &Option<Band>| d.map_or(0.0, |b| b.rect.w);
+    let Some(base) = (0..out.discs.len()).rev().max_by(|&a, &b| side(&out.discs[a]).total_cmp(&side(&out.discs[b])))
+    else {
+        return out;
+    };
+    let Some(ground) = out.discs[base].map(|b| b.rect) else { return out };
+    let count = out.discs.iter().flatten().count() - 1;
+    // The ends of the stems are spread evenly over a cap of directions from the foot. The
+    // end of an arc is seen from its start half as far from upright as it has turned.
+    let cap = 1.0 - (PLANT_DROOP / 2.0).cos();
+    let room = (std::f64::consts::TAU * cap / count.max(1) as f64).sqrt();
+    let flare = (STEM_ROOM * room).min(STEM_FLARE);
+    let mut grown = 0;
+    let stems = (0..out.discs.len())
+        .map(|index| {
+            let rect = out.discs[index].filter(|_| index != base)?.rect;
+            let tilt = (1.0 - (grown as f64 + 0.5) / count as f64 * cap).acos();
+            let stem = Stem::new(
+                rect.x + rect.w / 2.0,
+                rect.y + rect.h / 2.0,
+                (rect.w - 1.0) / 2.0,
+                flare,
+                grown as f64 * STEM_TURN,
+                2.0 * tilt,
+            );
+            grown += 1;
+            Some(stem)
+        })
+        .collect();
+    out.plant = Some(Plant {
+        base,
+        cx: ground.x + ground.w / 2.0,
+        cy: ground.y + ground.h / 2.0,
+        radius: ground.w / 2.0,
+        stems,
+    });
+    out
+}
+
 /// How many times taller than wide a stack of tensors is made, where there is room for it.
 const STACK_ASPECT: f64 = 6.0;
 
@@ -814,6 +1056,7 @@ pub fn arrange(model: &Model, arrangement: Arrangement) -> Layout {
         Arrangement::Logical => layout(model),
         Arrangement::Stacked => stacked(model),
         Arrangement::BlockSpirals => block_spirals(model),
+        Arrangement::Plant => plant(model),
         Arrangement::Physical | Arrangement::Coil | Arrangement::Sphere => {
             // In the order of the file. Every tensor starts a new row, so the last row of
             // each is only partly filled.
@@ -1208,6 +1451,7 @@ mod tests {
             "helix",
             "sphere",
             "block-spirals",
+            "plant",
         ];
         let found: Vec<Arrangement> = names.iter().filter_map(|n| Arrangement::named(n)).collect();
         assert_eq!(found, Arrangement::ALL);
@@ -1224,7 +1468,8 @@ mod tests {
                 Arrangement::SpiralHelix,
                 Arrangement::RoundHelix,
                 Arrangement::Coil,
-                Arrangement::Sphere
+                Arrangement::Sphere,
+                Arrangement::Plant
             ]
         );
         let mut labels: Vec<&str> = Arrangement::ALL.iter().map(|a| a.label()).collect();
@@ -1270,6 +1515,143 @@ mod tests {
             assert!(rects[i + 1..].iter().all(|b| !a.intersects(b)), "{rects:?}");
         }
         assert!(s.rect(0).is_none() && s.rect(disc(9)).is_none() && s.rect(ALL).is_none());
+    }
+
+    #[test]
+    fn a_plant_is_the_largest_disc_and_a_stem_for_every_other() {
+        let mut names = vec![("token_embd.weight".to_string(), [2000, 64])];
+        names.extend((0..12).map(|b| (format!("blk.{b}.attn_q.weight"), [64 + 8 * b, 64])));
+        let names: Vec<(&str, [u64; 2])> = names.iter().map(|(n, s)| (n.as_str(), *s)).collect();
+        let model = model(&names);
+        let (flat, grown) = (arrange(&model, Arrangement::BlockSpirals), arrange(&model, Arrangement::Plant));
+        // The same discs at the same places, so the same tiles.
+        assert_eq!((&grown.discs, grown.bounds, grown.groups.len()), (&flat.discs, flat.bounds, 13));
+        assert!(grown.only_3d() && flat.plant.is_none() && !flat.only_3d());
+        assert_eq!((Arrangement::Plant.label(), Arrangement::named("plant")), ("Plant (3D)", Some(Arrangement::Plant)));
+        let plant = grown.plant.as_ref().unwrap();
+        // The embedding is the largest: it is the base, and the stems start at its middle.
+        let ground = grown.rect(disc(0)).unwrap();
+        assert_eq!((plant.base, plant.radius), (0, ground.w / 2.0));
+        assert_eq!((plant.cx, plant.cy), (ground.x + ground.w / 2.0, ground.y + ground.h / 2.0));
+        assert!(plant.stem(0).is_none() && plant.stem(13).is_none());
+        let stems: Vec<Stem> = (1..13).map(|g| *plant.stem(g).unwrap()).collect();
+        for (group, stem) in stems.iter().enumerate() {
+            let r = grown.rect(disc(group + 1)).unwrap();
+            assert_eq!((stem.cx, stem.cy, stem.turns), (r.x + r.w / 2.0, r.y + r.h / 2.0, r.w / 2.0 + 1.0));
+            // As much surface as the disc has area.
+            let surface = std::f64::consts::TAU * stem.width * stem.length / 3.0;
+            let rings = (r.w - 1.0) / 2.0;
+            assert!((surface - std::f64::consts::PI * rings * rings).abs() < 1e-9 * surface.max(1.0));
+            assert!(stem.width <= STEM_FLARE * stem.length + 1e-9);
+        }
+        // Each bends over further than the one before, to another side, the last past level.
+        assert!(stems.windows(2).all(|w| w[0].bend < w[1].bend && w[0].lean != w[1].lean));
+        assert!(stems[0].bend < 0.5 && stems[11].bend > std::f64::consts::FRAC_PI_2 && stems[11].bend < PLANT_DROOP);
+        // The ends of no two stems run into each other, and none comes down to the ground.
+        let ends: Vec<[f64; 3]> = stems.iter().map(|s| s.axis(1.0, 1.0)[0]).collect();
+        for (i, a) in ends.iter().enumerate() {
+            assert!(a[1] > stems[i].width, "{a:?}");
+            for (j, b) in ends.iter().enumerate().skip(i + 1) {
+                let apart = (0..3).map(|k| (a[k] - b[k]).powi(2)).sum::<f64>().sqrt();
+                assert!(apart > stems[i].width + stems[j].width, "{i} {j}: {apart}");
+            }
+        }
+        let (wide, high) = plant.reach(1.0);
+        assert!(ends.iter().all(|e| e[0].hypot(e[2]) < wide && e[1] < high));
+        // The base is a slice off the top of a sphere as large as its disc: the middle is the
+        // top, where the stems start, and the rim is a ring below it.
+        let ball = plant.radius;
+        let far = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+        assert_eq!(plant.ground(0.0, 0.0, 0.0), [0.0; 3]);
+        for (x, y) in [(ball, 0.0), (0.0, -ball), (0.6 * ball, 0.8 * ball)] {
+            let rim = plant.ground(x, y, 0.0);
+            assert!(
+                (rim[1] + plant.depth()).abs() < 1e-9 && (rim[0].hypot(rim[2]) - 0.75f64.sqrt() * ball).abs() < 1e-9
+            );
+        }
+        assert!(wide >= 0.75f64.sqrt() * ball);
+        for (x, y) in [(3.5, -2.25), (0.3 * ball, 0.4 * ball), (-0.7 * ball, 0.1 * ball), (0.0, 0.99 * ball)] {
+            // On the sphere, and found again from where it is; what stands out is further out.
+            let at = plant.ground(x, y, 0.0);
+            assert!((far(at, [0.0, -ball, 0.0]) - ball).abs() < 1e-9 * ball);
+            assert!((far(plant.ground(x, y, 2.0), [0.0, -ball, 0.0]) - ball - 2.0).abs() < 1e-9 * ball);
+            let back = plant.flat(at).unwrap();
+            assert!((back.0 - x).abs() < 1e-6 && (back.1 - y).abs() < 1e-6, "{back:?}");
+            // Every weight has the same share of it as of the disc.
+            let e = 1e-3;
+            let (a, b) = (plant.ground(x + e, y, 0.0), plant.ground(x, y + e, 0.0));
+            let (u, v): ([f64; 3], [f64; 3]) =
+                (std::array::from_fn(|i| a[i] - at[i]), std::array::from_fn(|i| b[i] - at[i]));
+            let c = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+            assert!((c.iter().map(|p| p * p).sum::<f64>().sqrt() / (e * e) - 1.0).abs() < 1e-2, "{x} {y}");
+        }
+        assert_eq!((plant.flat([0.0, 1.0, 0.0]), plant.flat([0.0, -0.6 * ball, 0.0])), (None, None));
+        assert!(plant.reach(2.0).1 > 1.9 * high - stems[0].width);
+        // A model of one group is only a base.
+        let alone = arrange(&super::tests::model(&[("token_embd.weight", [100, 64])]), Arrangement::Plant);
+        assert_eq!(alone.plant.as_ref().map(|p| (p.base, p.stems.clone())), Some((0, vec![None])));
+    }
+
+    #[test]
+    fn a_place_on_a_stem_is_a_place_on_its_disc() {
+        let stem = Stem::new(500.0, 700.0, 200.0, 0.15, 2.0, 1.3);
+        let far = |a: [f64; 3], b: [f64; 3]| (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+        // The root is the middle of the base, and the stem starts upright.
+        let [root, bent, level] = stem.axis(0.0, 1.0);
+        assert!(far(root, [0.0; 3]) < 1e-9 && far(bent, [2f64.cos(), 0.0, 2f64.sin()]) < 1e-9);
+        assert!(far(level, [-(2f64.sin()), 0.0, 2f64.cos()]) < 1e-9);
+        // It is as long as it says, however it is stretched, and bends over to its side.
+        for spacing in [1.0, 2.5] {
+            let steps = 2000;
+            let long: f64 = (0..steps)
+                .map(|i| {
+                    far(
+                        stem.axis(i as f64 / steps as f64, spacing)[0],
+                        stem.axis((i + 1) as f64 / steps as f64, spacing)[0],
+                    )
+                })
+                .sum();
+            assert!((long - stem.length * spacing).abs() < 1e-3 * long);
+            let end = stem.axis(1.0, spacing)[0];
+            assert!(end[1] > 0.0 && (end[2].atan2(end[0]) - 2.0).abs() < 1e-9);
+        }
+        // Thin at the root and widest at the end; the helix makes all its turns on the way.
+        assert_eq!(
+            (stem.radius(0.0), stem.radius(1.0), stem.along(0.0), stem.along(stem.turns)),
+            (STEM_ROOT * stem.width, stem.width, 0.0, 1.0)
+        );
+        assert_eq!((stem.axis(0.0, 1.0)[0], stem.axis(0.0, 3.0)[0]), ([0.0; 3], [0.0; 3]));
+        assert!(stem.radius(0.5) < 0.3 * stem.width + 1e-9 && (stem.turns_at(stem.along(77.0)) - 77.0).abs() < 1e-9);
+        // There and back: a point of the disc is found again from where it is on the stem.
+        for (x, y) in [(150.25, 20.5), (-3.5, 190.0), (-120.0, -80.5), (40.0, -0.25), (0.5, 0.25), (60.0, 0.25)] {
+            for spacing in [1.0, 3.0] {
+                let at = stem.at(x, y, (x, y), 0.0, spacing);
+                let (along, angle, out) = stem.around(at, spacing).unwrap();
+                assert!((out - stem.radius(along)).abs() < 1e-6, "{x} {y}");
+                let back = stem.flat(along, angle);
+                assert!((back.0 - x).abs() < 1e-6 && (back.1 - y).abs() < 1e-6, "{x} {y}: {back:?}");
+                // What stands out from the stem is further from its middle, at the same place.
+                let (higher, turned, further) = stem.around(stem.at(x, y, (x, y), 5.0, spacing), spacing).unwrap();
+                assert!((higher - along).abs() < 1e-9 && (further - out - 5.0).abs() < 1e-6);
+                assert!((turned - angle).abs() < 1e-6);
+            }
+        }
+        // One ring further out is one turn further along, at the same angle around the stem.
+        let (a, b) = (stem.around(stem.at(50.0, -30.0, (50.0, -30.0), 0.0, 1.0), 1.0).unwrap(), 50f64.hypot(30.0));
+        let next =
+            stem.around(stem.at(50.0 * (b + 1.0) / b, -30.0 * (b + 1.0) / b, (50.0, -30.0), 0.0, 1.0), 1.0).unwrap();
+        assert!((next.1 - a.1).abs() < 1e-9 && (stem.turns_at(next.0) - stem.turns_at(a.0) - 1.0).abs() < 1e-6);
+        // Where a ring ends and the next begins, the corners of a cell stay together.
+        let (above, below) =
+            (stem.at(100.0, -0.5, (100.0, 0.5), 0.0, 1.0), stem.at(100.0, 0.5, (100.0, 0.5), 0.0, 1.0));
+        assert!(far(above, below) < 2.0 && far(stem.at(100.0, -0.5, (100.0, -0.5), 0.0, 1.0), below) > 2.0);
+        // Before the root and beyond the end there is no stem.
+        assert_eq!(stem.around([0.0, -5.0, 0.0], 1.0), None);
+        let [end, bent, _] = stem.axis(1.0, 1.0);
+        let on: [f64; 3] = std::array::from_fn(|i| end[i] + 3.0 * bent[i]);
+        let past: [f64; 3] = std::array::from_fn(|i| 1.02 * end[i]);
+        assert!(stem.around(on, 1.0).is_some_and(|(along, _, out)| along > 0.999 && (out - 3.0).abs() < 1e-6));
+        assert!(stem.around(past, 1.0).is_none_or(|(along, ..)| along < 1.0));
     }
 
     #[test]

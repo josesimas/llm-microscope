@@ -193,6 +193,21 @@ impl Doc {
                            in the middle, the last at the rim. Point at a weight to see which tensor it belongs to.";
                 (title, format!("{text}\n\n{how}"))
             }
+            // The base and the stems of a plant are explained as the groups they are made of.
+            Arrangement::Plant => {
+                let (title, text) = llm_microscope::explain::explain(&self.model, self.logical.groups.get(index)?);
+                let how = if self.layout.plant.as_ref().is_some_and(|p| p.base == index) {
+                    "It is the largest block, so here it is the base of the plant: all its weights wound into one \
+                     round spiral and laid over a slice off the top of a sphere, the first at the top and the last at \
+                     the rim, each with the same share of it. The other blocks grow out of its top."
+                } else {
+                    "Here it is one stem of the plant. All its weights are wound into a tight helix around the stem, \
+                     in the order of the file: the first at the root, in the middle of the base, and the last at \
+                     the end. The stem widens as it grows, so every weight has the same share of its surface. \
+                     Spacing sets how long the stems are. Point at a weight to see which tensor it belongs to."
+                };
+                (title, format!("{text}\n\n{how}"))
+            }
             Arrangement::SpiralBack | Arrangement::RoundSpiralBack => (
                 "All weights, in a spiral from the end".to_string(),
                 "Every weight of the model wound into a spiral from the end of the file backwards: the last weight \
@@ -861,6 +876,7 @@ impl App {
                 l if l.stacked() => "stacked tensors have",
                 l if l.coil.is_some() => "a helix has",
                 l if l.sphere.is_some() => "a sphere has",
+                l if l.plant.is_some() => "a plant has",
                 _ => "a spiral in 3D has",
             };
             let mut message = format!("{what} no flat view to export");

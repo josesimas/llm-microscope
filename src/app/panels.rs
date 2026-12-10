@@ -667,6 +667,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "All tensors in the order of the file on one ribbon, coiled around a cylinder like a spring: the first weight of the file is at the top, and the ribbon winds downwards with space between its turns. Drawn in 3D.",
                 "All tensors in the order of the file, wrapped around a sphere: the first weight of the file is at the top pole and the last at the bottom one, and every weight has the same share of the surface. Drawn in 3D.",
                 "The groups of the logical arrangement, each as one disc: all the weights of a block in the order of the file, wound into a round spiral.",
+                "The round spirals of the blocks as a plant: the largest block is the base, a slice off the top of a sphere, and every other block is a tight helix around a thin stem that grows from the top of the base, bends over to its own side and widens towards its end. Drawn in 3D.",
             ];
             for (a, hint) in Arrangement::ALL.into_iter().zip(hints) {
                 ui.selectable_value(&mut view.arrangement, a, a.label()).on_hover_text(hint);
@@ -678,7 +679,7 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
         let stacked = view.arrangement == Arrangement::Stacked;
         let only_3d = view.arrangement.only_3d();
         ui.horizontal(|ui| {
-            // Tensors that are stacked, the helixes and the sphere can only be drawn in 3D.
+            // Tensors that are stacked, the helixes, the sphere and the plant can only be drawn in 3D.
             let mut columns = view.columns || only_3d;
             ui.add_enabled_ui(!only_3d, |ui| ui.selectable_value(&mut columns, false, "Flat"));
             if !only_3d {
@@ -697,6 +698,8 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 "The space between one tensor of the stack and the next."
             } else if view.arrangement == Arrangement::Coil {
                 "The space between one turn of the helix and the next."
+            } else if view.arrangement == Arrangement::Plant {
+                "How long the stems are: the space between one turn of their helixes and the next."
             } else {
                 "The space between one turn of the spiral and the next: how steeply it climbs."
             });
