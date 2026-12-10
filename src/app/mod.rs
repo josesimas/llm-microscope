@@ -288,6 +288,13 @@ pub struct Options {
     pub columns: bool,
     /// Start in the 3D view, with lines instead of columns.
     pub lines: bool,
+    /// In 3D, where the light comes from: the angle around the scene and the angle above
+    /// level, in degrees.
+    pub light: Option<(f32, f32)>,
+    /// In 3D, the light turns with the camera.
+    pub light_follows: bool,
+    /// In 3D, how strongly the light shades, 1 being the usual.
+    pub shading: Option<f32>,
     /// `dark`, `white` or `sweep`.
     pub background: Option<String>,
     /// `logical`, `physical` or `sorted`.
@@ -464,6 +471,16 @@ impl App {
         if app.options.lines {
             app.settings.view.columns = true;
             app.settings.view.lines = true;
+        }
+        if let Some((turn, rise)) = app.options.light {
+            app.settings.view.light_turn = turn.rem_euclid(360.0);
+            app.settings.view.light_rise = rise.clamp(0.0, 90.0);
+        }
+        if app.options.light_follows {
+            app.settings.view.light_follows = true;
+        }
+        if let Some(shading) = app.options.shading {
+            app.settings.view.shading = shading.clamp(0.0, 3.0);
         }
         if let Some(a) = &app.options.arrangement {
             app.settings.view.arrangement = Arrangement::named(a).unwrap_or_default();

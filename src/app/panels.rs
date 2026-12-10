@@ -718,6 +718,35 @@ fn display_controls(ui: &mut egui::Ui, m: &mut Mapping, view: &mut ViewSettings,
                 );
             });
             ui.end_row();
+
+            ui.label("Light");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut view.light_follows, false, "In the scene")
+                    .on_hover_text("The light stays where it is while the view is turned.");
+                ui.selectable_value(&mut view.light_follows, true, "With the camera").on_hover_text(
+                    "The light turns with the view, so what faces the camera is always lit the same way.",
+                );
+            });
+            ui.end_row();
+
+            ui.label("Light from");
+            ui.add(egui::Slider::new(&mut view.light_turn, 0.0..=360.0).suffix("°")).on_hover_text(
+                "The side the light comes from, as an angle around the scene; with the camera, 0° is from behind it \
+                 and 90° from its right.",
+            );
+            ui.end_row();
+
+            ui.label("Light height");
+            ui.add(egui::Slider::new(&mut view.light_rise, 0.0..=90.0).suffix("°"))
+                .on_hover_text("How high the light stands: 0° is level, 90° straight above.");
+            ui.end_row();
+
+            ui.label("Shading");
+            ui.add(egui::Slider::new(&mut view.shading, 0.0..=3.0)).on_hover_text(
+                "How strongly the light shades the columns and the shapes they stand on. At 0 every weight has \
+                 exactly the colour of the flat view.",
+            );
+            ui.end_row();
         }
     });
     ui.add_space(4.0);

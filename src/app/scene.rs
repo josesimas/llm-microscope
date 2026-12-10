@@ -71,6 +71,8 @@ struct Globals {
     plant: vec4<f32>,
     // Where the camera is, from the point it looks at.
     eye: vec4<f32>,
+    // x, y, z: the direction to the light. w: how strongly it shades, 1 being the usual.
+    light: vec4<f32>,
 };
 struct TileInfo {
     // Corner of the tile relative to the point the camera looks at.
@@ -148,7 +150,7 @@ fn facing(at: vec2<f32>) -> f32 {
     } else {
         out.y = sign(at.y);
     }
-    return 0.86 + 0.14 * dot(out, vec2<f32>(-0.5, 0.866));
+    return 0.86 + 0.16 * dot(out, globals.light.xz);
 }
 
 @vertex
@@ -200,7 +202,7 @@ fn vs(
         // Lit from one side, and darker where the inside of the ribbon is seen: on the part
         // of the cylinder that faces away from the camera.
         let out = vec2<f32>(sin(angle) * right.x - cos(angle) * right.y, sin(angle) * right.y + cos(angle) * right.x);
-        lit = 0.8 + 0.2 * dot(out, vec2<f32>(-0.5, 0.866));
+        lit = 0.8 + 0.23 * dot(out, globals.light.xz);
         if globals.coil.x * cos(angle) < radius {
             lit *= 0.72;
         }
@@ -239,7 +241,9 @@ fn vs(
             + cross(right, up) * (far * towards + (far - radius) + globals.helix.z);
         // Lit softly from the upper left of the camera, so that it reads as a ball from
         // every side.
-        let facing = dot(vec3<f32>(sideways, upwards, 1.0 + towards), vec3<f32>(-0.406, 0.507, 0.761));
+        // Lit softly, so that it reads as a ball from every side.
+        let sun = vec3<f32>(dot(globals.light.xyz, right), dot(globals.light.xyz, up), dot(globals.light.xyz, cross(right, up)));
+        let facing = dot(vec3<f32>(sideways, upwards, 1.0 + towards), sun);
         lit = 0.5 + 0.5 * clamp(facing, 0.0, 1.0);
     } else if stemmed {
         // Every corner lies on the stem where it is: the rings of the disc are the turns of a
@@ -270,7 +274,7 @@ fn vs(
         let far = tile.stem.z * (STEM_ROOT + (1.0 - STEM_ROOT) * along * along) + select(corner.y * height * globals.params.x, 0.0, line);
         p = globals.plant.xyz + middle + outward * far;
         // Lit from one side, and darker where the inside of the stem is seen through its end.
-        lit = 0.8 + 0.2 * dot(outward, vec3<f32>(-0.406, 0.507, 0.761));
+        lit = 0.8 + 0.2 * dot(outward, globals.light.xyz);
         if dot(outward, globals.eye.xyz - p) < 0.0 {
             lit *= 0.72;
         }
@@ -288,7 +292,7 @@ fn vs(
         // them hides where the stems start: the top of the sphere is the foot of the plant.
         let stands = select((corner.y * height - abs(height)) * globals.params.x * 0.25, 0.0, line);
         p = globals.plant.xyz + vec3<f32>(at.x * wide, -far / (2.0 * ball), at.y * wide) + away * stands;
-        lit = 0.72 + 0.28 * clamp(dot(away, vec3<f32>(-0.406, 0.761, 0.507)), 0.0, 1.0);
+        lit = 0.72 + 0.28 * clamp(dot(away, normalize(globals.light.xyz + vec3<f32>(0.0, 0.5, 0.0))), 0.0, 1.0);
     } else if line {
         // A line: an upright strip that faces the camera, as wide as its cell.
         let across = (corner.x - 0.5) * max(tile.cell.x, tile.cell.y);
@@ -299,7 +303,9 @@ fn vs(
     // They also darken towards the ground, which separates neighbours of one colour.
     let from_ground = select(corner.y, 1.0 - corner.y, height < 0.0);
     let side = (0.88 * abs(normal.x) + 0.74 * abs(normal.z)) * (0.78 + 0.22 * from_ground);
-    let shade = (abs(normal.y) + side) * lit;
+    // Both as strongly as the light is set to shade; not at all leaves the colours as they are.
+    let strength = globals.light.w;
+    let shade = max(1.0 + (abs(normal.y) + side - 1.0) * strength, 0.0) * max(1.0 + (lit - 1.0) * strength, 0.0);
     var out: Out;
     out.position = globals.view_proj * vec4<f32>(p, 1.0);
     out.colour = pow(colour.rgb * shade, vec3<f32>(2.2));
@@ -331,6 +337,7 @@ struct Globals {
     up: [f32; 4],
     plant: [f32; 4],
     eye: [f32; 4],
+    light: [f32; 4],
 }
 
 /// Bytes of what the shader is told about one tile.
@@ -1687,6 +1694,13 @@ impl Scene {
         } else {
             (vh / zoom) as f32 * 0.09 * settings.column_height
         };
+        // The light stands in the scene, or beside the camera and turns with it.
+        let light = settings.light();
+        let light: [f32; 3] = if settings.light_follows {
+            std::array::from_fn(|i| eye.right[i] * light[0] + eye.up[i] * light[1] - eye.forward[i] * light[2])
+        } else {
+            light
+        };
         let globals = Globals {
             view_proj: eye.view_proj(aspect, distance * 0.02, reach_far),
             params: [column, eye.right[0], eye.right[2], settings.lines as u8 as f32],
@@ -1702,6 +1716,7 @@ impl Scene {
             up: [eye.up[0], eye.up[1], eye.up[2], 0.0],
             plant: [rooted[0] as f32, rooted[1] as f32, rooted[2] as f32, 0.0],
             eye: [eye.position[0], eye.position[1], eye.position[2], 0.0],
+            light: [light[0], light[1], light[2], settings.shading.clamp(0.0, 4.0)],
         };
         state.queue.write_buffer(&gpu.globals, 0, bytemuck::bytes_of(&globals));
         let stride = gpu.tile_stride as usize;

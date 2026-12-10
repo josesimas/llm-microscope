@@ -20,6 +20,10 @@ Usage: llm-microscope [FILE] [options]
   --token N            with --prompt: select token N instead of the last one
   --3d                 show the weights as columns in 3D
   --lines              as --3d, with thin lines side by side instead of columns
+  --light TURN:RISE    in 3D, where the light comes from, in degrees: the angle around the
+                       scene and the angle above level (330:30 unless given)
+  --light-follows      in 3D, the light turns with the camera
+  --shading N          in 3D, how strongly the light shades: 0 for not at all, 1 as usual
   --background NAME    dark | white | sweep
   --arrangement NAME   logical | physical | sorted | square | round | square-inverse |
                        round-inverse | stacked | square-3d | round-3d | helix |
@@ -86,6 +90,15 @@ fn parse_args() -> Result<app::Options, String> {
                 let text = value("--highlight")?;
                 let ends = text.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
                 o.highlight = Some(ends.ok_or("--highlight needs two numbers, as in 0.05:0.1")?);
+            }
+            "--light" => {
+                let text = value("--light")?;
+                let ends = text.split_once(':').and_then(|(a, b)| Some((a.parse().ok()?, b.parse().ok()?)));
+                o.light = Some(ends.ok_or("--light needs two angles, as in 330:30")?);
+            }
+            "--light-follows" => o.light_follows = true,
+            "--shading" => {
+                o.shading = Some(value("--shading")?.parse().map_err(|_| "--shading needs a number".to_string())?)
             }
             "--video" => o.video = Some(PathBuf::from(value("--video")?)),
             "-h" | "--help" => return Err(String::new()),

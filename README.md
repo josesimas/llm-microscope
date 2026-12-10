@@ -207,6 +207,13 @@ the view. The lines of a tensor stand side by side without gaps, so there are si
 many as columns; a weight of zero has no line at all. Zoomed in beyond one weight per pixel a
 line is as wide as its weight.
 
+The light can be set in the same panel. *Light from* is the side it comes from and *Light
+height* how high it stands, from level to straight above. *Light: In the scene* leaves it where
+it is while the view is turned; *With the camera* turns it with the view, so that what faces
+the camera is always lit the same way. *Shading* sets how strongly it shades the columns and
+the shapes they stand on; at 0 every weight has exactly the colour of the flat view. From the
+command line: `--light 120:60` for the two angles, `--light-follows` and `--shading 1.5`.
+
 - Drag to turn the view and to look from higher or lower.
 - Right-drag, middle-drag or Shift-drag to move over the ground; the arrow keys work too.
 - Scroll to zoom. Columns stay a few pixels wide, so zooming in shows finer ones until each

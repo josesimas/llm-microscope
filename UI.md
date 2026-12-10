@@ -356,6 +356,10 @@ In 3D the Display panel has two more rows:
 | 1 | **View** | **Flat** goes back to the flat picture. |
 | 2 | **Height** | Stretches or flattens the columns, from 0.05 to 4. |
 | 3 | **Drawn as** | **Columns**, or **Lines**: every column is replaced by thin vertical lines standing side by side without gaps, sixteen times as many as columns. A weight of zero has no line at all. |
+| 4 | **Light** | **In the scene**: the light stays where it is while the view is turned. **With the camera**: it turns with the view. |
+| 5 | **Light from** | The side the light comes from, 0° to 360° around the scene; with the camera, 0° is from behind it. |
+| 6 | **Light height** | How high the light stands, from 0° (level) to 90° (straight above). |
+| 7 | **Shading** | How strongly the light shades, from 0 (none: the colours of the flat view) to 3; 1 is the usual. |
 
 ![Columns and lines on the same tensor](docs/images/ui/22-3d-columns-lines.png)
 

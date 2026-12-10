@@ -102,9 +102,25 @@ pub struct ViewSettings {
     pub arrangement: Arrangement,
     /// The space between stacked tensors and the steepness of a helix, as a multiple of the usual.
     pub spacing: f32,
+    /// In 3D, where the light comes from: the angle around the upright axis, in degrees, and
+    /// the angle above level.
+    pub light_turn: f32,
+    pub light_rise: f32,
+    /// Whether those angles are counted from where the camera is, so that the light turns with
+    /// it, and not from the scene.
+    pub light_follows: bool,
+    /// How strongly the light shades what it falls on, as a multiple of the usual; 0 for none.
+    pub shading: f32,
 }
 
 impl ViewSettings {
+    /// The direction to the light of the 3D view: across, up and along the ground, or, where
+    /// the light follows the camera, to the right of the camera, up from it and towards it.
+    pub fn light(&self) -> [f32; 3] {
+        let (turn, rise) = (self.light_turn.to_radians(), self.light_rise.clamp(0.0, 90.0).to_radians());
+        [turn.sin() * rise.cos(), rise.sin(), turn.cos() * rise.cos()]
+    }
+
     /// Whether the 3D view is drawn: when asked for, and always for the stacked tensors and
     /// the helixes.
     pub fn three_d(&self) -> bool {
@@ -125,6 +141,10 @@ impl Default for ViewSettings {
             background: Background::Dark,
             arrangement: Arrangement::Logical,
             spacing: 1.0,
+            light_turn: 330.0,
+            light_rise: 30.0,
+            light_follows: false,
+            shading: 1.0,
         }
     }
 }
